@@ -17,24 +17,27 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.json.JsonMapper;
 
 /** The real thing: Postgres and Kafka in containers, Flyway migrations, and the after-commit publish. */
 @SpringBootTest
-@Testcontainers
 class OrderFlowIT {
 
-	@Container
+	// Started once and left running until the JVM exits (Testcontainers' reaper removes them).
+	// With @Container, JUnit stopped them before Spring closed its cached context, and the
+	// app's Kafka and connection-pool threads then retried a dead broker until CI timed out.
 	@ServiceConnection
-	static PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
+	static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
 
-	@Container
 	@ServiceConnection
-	static KafkaContainer kafka = new KafkaContainer("apache/kafka:3.9.1");
+	static final KafkaContainer kafka = new KafkaContainer("apache/kafka:3.9.1");
+
+	static {
+		postgres.start();
+		kafka.start();
+	}
 
 	@Autowired
 	OrderService service;

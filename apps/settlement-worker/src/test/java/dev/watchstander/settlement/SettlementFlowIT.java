@@ -11,30 +11,35 @@ import java.util.UUID;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.json.JsonMapper;
 
 /** INR orders need no pricing call, so these run without the pricing API. */
 @SpringBootTest
-@Testcontainers
 class SettlementFlowIT {
 
-	@Container
+	// Started once and left running until the JVM exits (Testcontainers' reaper removes them).
+	// With @Container, JUnit stopped them before Spring closed its cached context, and the
+	// app's Kafka and connection-pool threads then retried a dead broker until CI timed out.
 	@ServiceConnection
-	static PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
+	static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
 
-	@Container
 	@ServiceConnection
-	static KafkaContainer kafka = new KafkaContainer("apache/kafka:3.9.1");
+	static final KafkaContainer kafka = new KafkaContainer("apache/kafka:3.9.1");
+
+	static {
+		postgres.start();
+		kafka.start();
+	}
 
 	@Autowired
 	KafkaTemplate<String, String> producer;
@@ -44,6 +49,19 @@ class SettlementFlowIT {
 
 	@Autowired
 	JsonMapper json;
+
+	@Autowired
+	KafkaListenerEndpointRegistry listeners;
+
+	/**
+	 * Send nothing until every listener (main, retry and dead-letter) owns its partitions. On a
+	 * cold CI runner the first group join took longer than the tests' own waits.
+	 */
+	@BeforeEach
+	void listenersHavePartitions() {
+		await().atMost(Duration.ofSeconds(120)).until(() -> listeners.getListenerContainers().stream()
+				.allMatch(c -> c.getAssignedPartitions() != null && !c.getAssignedPartitions().isEmpty()));
+	}
 
 	@Test
 	void anOrderIsSettledExactlyOnceEvenWhenRedelivered() {

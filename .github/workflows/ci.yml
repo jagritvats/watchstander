@@ -28,6 +28,8 @@ jobs:
 
   jvm:
     runs-on: ubuntu-24.04
+    # A cold build with Testcontainers takes about 5 minutes; a hang should fail, not burn an hour.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
