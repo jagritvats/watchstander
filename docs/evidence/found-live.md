@@ -1,7 +1,7 @@
 # Problems found only by running it
 
-Every item below passed the offline test suite (480+ tests) and failed on the first live bring-up
-on k3d, on 2026-12-02. Each one is listed as what was seen, why, and the fix.
+Every item below passed the offline test suite (480+ tests) and failed on the first live runs
+(k3d, then EKS, then the first GitHub Actions run), on 2026-12-02. Each one is listed as what was seen, why, and the fix.
 
 | # | What was seen | Cause | Fix |
 |---|---|---|---|
@@ -16,6 +16,9 @@ on k3d, on 2026-12-02. Each one is listed as what was seen, why, and the fix.
 | 9 | The new Kafka read tool could not work inside the cluster | It uses `kubectl exec`, which the agent's RBAC rightly does not grant | The in-cluster image turns those tools off; lag and offsets still come from Prometheus (`49d7148`) |
 | 10 | The oracle (a scripted perfect agent) scored 0.88 on `pricing-readiness-failing`: "new alerts after acting: OrderApiErrors" | The previous fault's fix restarted `postgres-proxy`; the old pod was still shutting down when the bench judged the system quiet, and when it exited at 14:54:23 it broke every ledger DB connection 30 s into the next fault | "Quiet" now also requires no terminating pods and no rollout in progress (`7428c1c`) |
 | 11 | Tempo on EKS kept restarting; no traces | OOM-killed at 512Mi by the start-up trace burst (on k3d it idles near 60Mi) | EKS overlay gives it 1Gi (`81cd674`) |
+| 12 | CI: `./gradlew: Permission denied` in the JVM job and the k3d smoke test | The public export is extracted on Windows, which drops executable bits | The export copies them from the source tree (`1b47e2f`) |
+| 13 | CI only: four CLI tests failed | Under `GITHUB_ACTIONS` Typer forces colour, so error text arrived split by escape codes | A root `conftest.py` turns forced colour off for tests (`1b47e2f`) |
+| 14 | CI only: checkov flagged the AZ lookup and module pins | The subnets followed "the first two available zones", which can change; modules used `~>` ranges | Named zones; exact module versions; the git-hash rule skipped with its reason (`1b47e2f`) |
 
 Numbers behind item 6, from Prometheus during a three-minute 500/s burst:
 

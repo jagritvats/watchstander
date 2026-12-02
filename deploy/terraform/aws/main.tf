@@ -4,16 +4,14 @@
 
 locals {
   name = "watchstander-${var.env}"
-  azs  = slice(data.aws_availability_zones.available.names, 0, 2)
-}
-
-data "aws_availability_zones" "available" {
-  state = "available"
+  # Named zones, not "the first two available": the subnets must not move if AWS adds or
+  # reorders zones in the region (checkov CKV_AWS_394).
+  azs = ["${var.region}a", "${var.region}b"]
 }
 
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 6.0"
+  version = "6.8.0"
 
   name = local.name
   cidr = "10.40.0.0/16"
@@ -37,7 +35,7 @@ module "vpc" {
 
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
-  version = "~> 21.0"
+  version = "21.30.2"
 
   name               = local.name
   kubernetes_version = var.kubernetes_version

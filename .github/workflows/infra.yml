@@ -39,7 +39,9 @@ jobs:
           quiet: true
           # CKV_AWS_39: the API endpoint is public on purpose (a laptop drives the demo), but
           # limited to admin_cidrs, which refuses 0.0.0.0/0 (see variables.tf).
-          skip_check: CKV_AWS_39
+          # CKV_TF_1 asks for git commit hashes; these are registry modules pinned to exact
+          # versions, which the registry serves immutably.
+          skip_check: CKV_AWS_39,CKV_TF_1
 
   charts:
     runs-on: ubuntu-24.04
