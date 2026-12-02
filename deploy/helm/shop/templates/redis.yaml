@@ -1,0 +1,95 @@
+# Redis sits behind redis-proxy (toxiproxy), which is how the bench degrades the cache link
+# without touching Redis itself. Clients use the `redis` Service, which points at the proxy.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-primary
+  labels: {app.kubernetes.io/name: redis-primary, app.kubernetes.io/part-of: shop}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: redis-primary}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: redis-primary, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: redis
+          image: {{ .Values.images.redis }}
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+          ports:
+            - {name: redis, containerPort: 6379}
+          readinessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {memory: 96Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-primary
+spec:
+  selector: {app.kubernetes.io/name: redis-primary}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-proxy
+data:
+  toxiproxy.json: |
+    [{"name": "redis", "listen": "0.0.0.0:6379", "upstream": "redis-primary:6379", "enabled": true}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-proxy
+  labels: {app.kubernetes.io/name: redis-proxy, app.kubernetes.io/part-of: shop}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: redis-proxy}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: redis-proxy, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: proxy
+          image: {{ .Values.images.toxiproxy }}
+          args: ["-host", "0.0.0.0", "-config", "/config/toxiproxy.json"]
+          ports:
+            - {name: redis, containerPort: 6379}
+            - {name: api, containerPort: 8474}
+          readinessProbe:
+            httpGet: {path: /version, port: api}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: config, mountPath: /config}
+      volumes:
+        - name: config
+          configMap: {name: redis-proxy}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+spec:
+  selector: {app.kubernetes.io/name: redis-proxy}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-proxy-api
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: redis-proxy}
+  ports:
+    - {name: api, port: 8474, targetPort: api, nodePort: {{ .Values.nodePorts.redisProxyApi }}}

@@ -1,0 +1,5 @@
+rootProject.name = 'watchstander-apps'
+
+include 'fault-kit'
+include 'ledger-service'
+include 'settlement-worker'

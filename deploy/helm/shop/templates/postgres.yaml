@@ -1,0 +1,128 @@
+# Postgres sits behind postgres-proxy (toxiproxy), mirroring redis-proxy, so the bench can inject
+# database link latency without touching Postgres itself. Clients use the `postgres` Service, which
+# points at the proxy; the Prometheus ServiceMonitor scrapes `postgres-primary` directly.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels: {app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: shop}
+spec:
+  serviceName: postgres-primary
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: postgres}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: postgres, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.images.postgres }}
+          args: ["-c", "max_connections=100", "-c", "log_min_duration_statement=1000"]
+          env:
+            - {name: POSTGRES_DB, value: {{ .Values.postgres.database | quote }}}
+            - {name: POSTGRES_USER, value: {{ .Values.postgres.user | quote }}}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: shop-postgres, key: password}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", {{ .Values.postgres.user | quote }}]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+        - name: exporter
+          image: {{ .Values.images.postgresExporter }}
+          env:
+            - name: DATA_SOURCE_NAME
+              valueFrom: {secretKeyRef: {name: shop-postgres, key: exporter-dsn}}
+          ports:
+            - {name: metrics, containerPort: 9187}
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {memory: 64Mi}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        {{- with .Values.postgres.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storage }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-primary
+  labels: {app.kubernetes.io/name: postgres}
+spec:
+  selector: {app.kubernetes.io/name: postgres}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+    - {name: metrics, port: 9187, targetPort: metrics}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-proxy
+data:
+  toxiproxy.json: |
+    [{"name": "postgres", "listen": "0.0.0.0:5432", "upstream": "postgres-primary:5432", "enabled": true}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-proxy
+  labels: {app.kubernetes.io/name: postgres-proxy, app.kubernetes.io/part-of: shop}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: postgres-proxy}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: postgres-proxy, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: proxy
+          image: {{ .Values.images.toxiproxy }}
+          args: ["-host", "0.0.0.0", "-config", "/config/toxiproxy.json"]
+          ports:
+            - {name: postgres, containerPort: 5432}
+            - {name: api, containerPort: 8474}
+          readinessProbe:
+            httpGet: {path: /version, port: api}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: config, mountPath: /config}
+      volumes:
+        - name: config
+          configMap: {name: postgres-proxy}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: {app.kubernetes.io/name: postgres-proxy}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-proxy-api
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: postgres-proxy}
+  ports:
+    - {name: api, port: 8474, targetPort: api, nodePort: {{ .Values.nodePorts.postgresProxyApi }}}

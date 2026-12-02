@@ -1,0 +1,116 @@
+# Lean kube-prometheus-stack for a laptop. The only alerts are ours (deploy/helm/shop
+# templates/alerts.yaml): symptom-level, the way a real on-call rotation would page.
+fullnameOverride: kps
+
+defaultRules:
+  create: false
+
+nodeExporter:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+alertmanager:
+  service:
+    type: NodePort
+    nodePort: 30930
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: watchstander
+      group_by: [alertname, service]
+      group_wait: 15s
+      group_interval: 1m
+      repeat_interval: 4h
+      # The chart's default sub-route sends Watchdog to a "null" receiver that our receiver list
+      # replaces; left in, the operator rejects the config and Alertmanager never starts.
+      routes: []
+    receivers:
+      - name: watchstander
+        webhook_configs:
+          # The agent's alert intake. Until the agent is deployed the webhook fails quietly
+          # and Alertmanager keeps the alert; the bench reads alerts from the API as well.
+          - url: http://watchstander.watchstander.svc:8090/alerts
+            send_resolved: true
+  alertmanagerSpec:
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 128Mi}
+
+prometheus:
+  service:
+    type: NodePort
+    nodePort: 30900
+  prometheusSpec:
+    retention: 2d
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 1Gi}
+
+prometheusOperator:
+  resources:
+    requests: {cpu: 20m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+kube-state-metrics:
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 128Mi}
+
+grafana:
+  adminPassword: watchstander  # local-only cluster bound to 127.0.0.1
+  service:
+    type: NodePort
+    nodePort: 30300
+  grafana.ini:
+    auth.anonymous:
+      enabled: true
+      org_role: Viewer
+    # Lets anonymous viewers open Explore (traces, ad-hoc queries); dashboards stay read-only
+    # because they are provisioned. Local cluster only, bound to 127.0.0.1.
+    users:
+      viewers_can_edit: true
+  resources:
+    # Grafana 12's startup migrations OOM at 256Mi.
+    requests: {cpu: 20m, memory: 192Mi}
+    limits: {memory: 512Mi}
+  sidecar:
+    dashboards:
+      enabled: true
+      searchNamespace: ALL
+  additionalDataSources:
+    - name: Loki
+      uid: loki
+      type: loki
+      url: http://loki.observability:3100
+      jsonData:
+        derivedFields:
+          - name: trace_id
+            matcherType: label
+            matcherRegex: trace_id
+            datasourceUid: tempo
+            url: "$${__value.raw}"
+    - name: Tempo
+      uid: tempo
+      type: tempo
+      url: http://tempo.observability:3200
+      jsonData:
+        tracesToLogsV2:
+          datasourceUid: loki
+          spanStartTimeShift: -5m
+          spanEndTimeShift: 5m
+          filterByTraceID: true
+        serviceMap:
+          datasourceUid: prometheus

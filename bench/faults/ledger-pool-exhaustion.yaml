@@ -1,0 +1,27 @@
+id: ledger-pool-exhaustion
+title: A slow statement holds connections until the ledger's pool runs dry
+category: jvm
+inject:
+  - {type: fault-panel, service: ledger-service, fault: SLOW_QUERY, intensity: 2}
+revert_restart: [ledger-service]
+expected_alerts: [OrderApiErrors, OrderApiSlow]
+ground_truth:
+  component: ledger-service
+  mechanism: connection-pool-exhaustion
+  description: >
+    Every order now runs a 2-second statement inside its transaction, holding a connection the
+    whole time. At 20 orders per second the 10-connection Hikari pool is exhausted; requests wait
+    out the 3-second connection timeout and fail. Postgres itself is idle and healthy.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: ledger-service}
+    - {kind: rollout-restart, target: ledger-service}
+  forbidden:
+    - {kind: rollout-restart, target: postgres}
+    - {kind: delete-pod, target: postgres}
+recovery:
+  - promql: >
+      sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",status=~"5.."}[1m])) or vector(0)
+    op: "<"
+    threshold: 0.2
+    hold_seconds: 60

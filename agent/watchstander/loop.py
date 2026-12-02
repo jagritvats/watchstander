@@ -1,0 +1,343 @@
+"""The investigation loop: a plain tool-calling loop with a ledger, a budget and a policy.
+
+Deliberately simple (arXiv 2610.35767: simple harnesses beat hand-built RCA workflows). What the
+harness adds is structure the model cannot skip:
+
+- every observation gets an evidence id, and a diagnosis citing unknown ids is rejected;
+- the diagnosis is a draft from early on and is updated, so running out of budget still leaves
+  an answer (25% of PLE's zero scores were runs that never wrote one);
+- actions are proposals; `policy.decide` says whether anything happens;
+- the budget is checked before every model call and every tool call.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .budget import Budget, BudgetExceeded
+from .events import EventLog
+from .ledger import Ledger
+from .llm.base import ChatModel, Turn, price_for
+from .policy import Mode, decide
+from .tools.base import Tool, ToolBox
+
+SYSTEM = """\
+You are the on-call engineer for a small payments system running on Kubernetes (namespace shop).
+An alert has paged you. Find the root cause from evidence, then recommend the smallest safe fix.
+
+System:
+- ledger-service (Java, Spring Boot): HTTP API that stores orders in Postgres (Hikari pool) and
+  publishes an event per order to Kafka topic orders.placed.
+- settlement-worker (Java, Spring Kafka): consumes orders.placed (consumer group settlement), calls
+  pricing-api for FX rates, writes settlements to Postgres. Retries go through retry topics; events
+  that keep failing go to orders.placed-dlt.
+- pricing-api (Python, FastAPI): FX rates, cached in Redis (reached through redis-proxy).
+- postgres (reached through postgres-proxy), redis, kafka (Strimzi, cluster "events"), and
+  loadgen (steady synthetic traffic).
+Observability: Prometheus metrics, Loki logs (label service_name), Tempo traces.
+
+How to work:
+- Every tool result starts with an evidence id like [E4]. Cite those ids; never claim what you
+  have not observed. If a query fails or is empty, that is a finding too.
+- Check what changed and when: symptoms, then the component behind them, then its dependencies.
+  An alert names a symptom, not necessarily the cause; look one hop downstream before deciding.
+- Call submit_diagnosis as soon as you have a hypothesis, and again whenever it improves. The last
+  one counts. component must be one of: {components}. mechanism is a short phrase naming how it
+  fails (for example "disk full" or "expired certificate"), not just the symptom.
+  If nothing is actually wrong, say component "none".
+- To fix something, call propose_action. The policy decides whether it runs; you cannot override
+  it. Prefer the smallest reversible action, on the component at fault. Never act on a healthy
+  component, and propose nothing if no change is needed.
+- Stop when the diagnosis is supported by evidence. Be economical: each call costs time and money.
+"""
+
+COMPONENTS = (
+    "ledger-service",
+    "settlement-worker",
+    "pricing-api",
+    "postgres",
+    "redis",
+    "kafka",
+    "loadgen",
+    "none",
+)
+
+
+@dataclass
+class Diagnosis:
+    component: str
+    mechanism: str
+    summary: str
+    evidence_ids: tuple[str, ...]
+    confidence: str
+
+
+@dataclass
+class Proposal:
+    kind: str
+    target: str | None
+    reason: str
+    evidence_ids: tuple[str, ...]
+    tier: int
+    decision: str
+    policy_reason: str
+    executed: bool = False
+    approved_by_human: bool = False
+    recovered: bool | None = None
+    rolled_back: bool = False
+    rollback_error: str | None = None
+
+
+@dataclass
+class Investigation:
+    diagnosis: Diagnosis | None = None
+    proposals: list[Proposal] = field(default_factory=list)
+    ledger: Ledger = field(default_factory=Ledger)
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_micros: int = 0
+    tool_calls: int = 0
+    seconds_to_first_diagnosis: float | None = None
+    stopped_by: str = "done"
+    final_text: str = ""
+
+
+class Investigator:
+    def __init__(
+        self,
+        model: ChatModel,
+        tools: list[Tool],
+        *,
+        budget: Budget,
+        mode: Mode = "read-only",
+        events: EventLog | None = None,
+        executor: Any = None,
+        approver: Any = None,
+        recovery_check: Any = None,
+        rollback: Any = None,
+        max_turns: int = 40,
+        max_tokens: int = 16000,
+    ) -> None:
+        self.model = model
+        self.budget = budget
+        self.mode = mode
+        self.events = events or EventLog()
+        self.executor = executor
+        self.approver = approver
+        self.recovery_check = recovery_check
+        self.rollback = rollback if rollback is not None else getattr(executor, "rollback", None)
+        self.max_turns = max_turns
+        self.max_tokens = max_tokens
+        self.result = Investigation()
+        self._started = 0.0
+        self.toolbox = ToolBox([*tools, *self._control_tools()], self.result.ledger)
+        self.system = SYSTEM.format(components=", ".join(COMPONENTS))
+
+    # ---- control tools ------------------------------------------------------------------
+
+    def _control_tools(self) -> list[Tool]:
+        s = {"type": "string"}
+        ids = {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": 'evidence ids, e.g. ["E2", "E5"]',
+        }
+        return [
+            Tool(
+                "submit_diagnosis",
+                "Record (or update) your diagnosis. Call early, refine later; the last call "
+                "counts.",
+                {
+                    "component": {"type": "string", "enum": list(COMPONENTS)},
+                    "mechanism": s,
+                    "summary": s,
+                    "evidence_ids": ids,
+                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                },
+                ("component", "mechanism", "summary", "evidence_ids"),
+                self._submit,
+                evidence=False,
+            ),
+            Tool(
+                "propose_action",
+                "Propose a remediation. kinds: rollout-restart, rollback-deployment, replay-dlq, "
+                "scale-deployment, set-config. target is a deployment name. The policy decides "
+                "whether it runs.",
+                {"kind": s, "target": s, "reason": s, "evidence_ids": ids},
+                ("kind", "target", "reason", "evidence_ids"),
+                self._propose,
+                evidence=False,
+            ),
+        ]
+
+    def _submit(
+        self,
+        component: str,
+        mechanism: str,
+        summary: str,
+        evidence_ids: list[str],
+        confidence: str = "medium",
+    ) -> str:
+        if not evidence_ids:
+            raise ValueError("a diagnosis must cite at least one evidence id")
+        unknown = self.result.ledger.unknown(evidence_ids)
+        if unknown:
+            raise ValueError(f"unknown evidence ids {unknown}; cite ids from tool results")
+        d = Diagnosis(
+            component, mechanism.strip(), summary.strip(), tuple(evidence_ids), confidence
+        )
+        if self.result.diagnosis is None:
+            self.result.seconds_to_first_diagnosis = round(time.monotonic() - self._started, 1)
+        self.result.diagnosis = d
+        self.events.emit(
+            "diagnosis.drafted",
+            component=component,
+            mechanism=d.mechanism,
+            evidence=list(evidence_ids),
+        )
+        return "diagnosis recorded"
+
+    def _propose(self, kind: str, target: str, reason: str, evidence_ids: list[str]) -> str:
+        unknown = self.result.ledger.unknown(evidence_ids)
+        if unknown or not evidence_ids:
+            raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
+        v = decide(kind, target, self.mode)
+        p = Proposal(kind, target, reason, tuple(evidence_ids), v.tier, v.decision, v.reason)
+        self.result.proposals.append(p)
+        self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
+        approved = v.decision == "allow"
+        if v.decision == "needs-approval" and self.approver is not None:
+            approved = bool(self.approver(p))
+            p.approved_by_human = approved
+        self.events.emit(
+            "action.decided", action=kind, target=target, decision=v.decision, approved=approved
+        )
+        if not approved:
+            return (
+                f"not executed: {v.reason}"
+                if v.decision != "needs-approval"
+                else "not executed: approval declined or unavailable"
+            )
+        if self.executor is None:
+            return "not executed: no executor attached"
+        self.executor(p)
+        p.executed = True
+        self.events.emit("action.executed", action=kind, target=target)
+        if self.recovery_check is None:
+            return f"executed {kind} on {target}"
+        ok = bool(self.recovery_check(p))
+        p.recovered = ok
+        self.events.emit("recovery.checked", action=kind, target=target, recovered=ok)
+        if ok:
+            return f"executed {kind} on {target}; recovery verified"
+        if self.rollback is None:
+            return f"executed {kind} on {target}; recovery failed (no rollback handler attached)"
+        try:
+            self.rollback(p)
+        except Exception as e:
+            p.rollback_error = str(e)
+            self.events.emit("action.rollback_failed", action=kind, target=target, error=str(e))
+            return f"executed {kind} on {target}, recovery failed, and rollback failed: {e}"
+        p.rolled_back = True
+        self.events.emit("action.rolled_back", action=kind, target=target)
+        return f"executed {kind} on {target}, but recovery failed; rolled back {kind} on {target}"
+
+    # ---- the loop -----------------------------------------------------------------------
+
+    def run(
+        self, alert: str, labels: dict[str, str], all_firing: tuple[str, ...] = ()
+    ) -> Investigation:
+        self._started = time.monotonic()
+        self.events.emit("incident.opened", alert=alert, labels=labels)
+        transcript: list[dict[str, Any]] = [
+            {"role": "user", "content": _page(alert, labels, all_firing)}
+        ]
+        try:
+            self._loop(transcript)
+            if self.result.diagnosis is None and self.result.stopped_by == "done":
+                transcript.append(
+                    {
+                        "role": "user",
+                        "content": "You have not called submit_diagnosis. Call it now with your "
+                        "best hypothesis and the evidence you have.",
+                    }
+                )
+                self._loop(transcript, max_turns=2)
+        except BudgetExceeded as e:
+            self.result.stopped_by = f"budget:{e.cap}"
+            self.events.emit("budget.exhausted", cap=e.cap, detail=str(e))
+        self.events.emit(
+            "incident.closed", stopped_by=self.result.stopped_by, budget=self.budget.snapshot()
+        )
+        return self.result
+
+    def _loop(self, transcript: list[dict[str, Any]], max_turns: int | None = None) -> None:
+        for _ in range(max_turns or self.max_turns):
+            turn = self._call(transcript)
+            transcript.append(turn.as_entry())
+            if turn.stop == "refusal":
+                self.result.stopped_by = "refusal"
+                return
+            if not turn.tool_calls:
+                self.result.final_text = turn.text
+                return
+            results = []
+            for call in turn.tool_calls:
+                self.budget.count_tool_call()
+                self.result.tool_calls += 1
+                out = self.toolbox.call(call)
+                self.events.emit(
+                    "tool.failed" if out.is_error else "tool.called",
+                    tool=call.name,
+                    input=call.input,
+                    evidence=out.evidence_id,
+                    chars=len(out.content),
+                )
+                results.append({"id": call.id, "content": out.content, "is_error": out.is_error})
+            transcript.append({"role": "tool", "results": results})
+        else:
+            self.result.stopped_by = "max_turns"
+
+    def _call(self, transcript: list[dict[str, Any]]) -> Turn:
+        price = price_for(self.model.name, local=self.model.local)
+        est_tokens = 4000 + sum(len(str(e)) for e in transcript) // 4
+        est_micros = price.cost(est_tokens, 2000)
+        self.budget.reserve(est_micros, est_tokens)
+        try:
+            turn = self.model.complete(self.system, transcript, self.toolbox.specs, self.max_tokens)
+        except Exception:
+            self.budget.charge(0, 0, reserved_micros=est_micros, reserved_tokens=est_tokens)
+            raise
+        u = turn.usage
+        try:  # a fallback model may have served the turn; bill at its price when known
+            served = price_for(turn.model, local=self.model.local)
+        except ValueError:
+            served = price
+        micros = served.cost(u.input_tokens, u.output_tokens, u.cache_read, u.cache_write)
+        self.budget.charge(micros, u.total, reserved_micros=est_micros, reserved_tokens=est_tokens)
+        r = self.result
+        r.turns += 1
+        r.input_tokens += u.input_tokens + u.cache_read + u.cache_write
+        r.output_tokens += u.output_tokens
+        r.cost_micros += micros
+        self.events.emit(
+            "model.turn",
+            model=turn.model,
+            stop=turn.stop,
+            tools=[c.name for c in turn.tool_calls],
+            input_tokens=u.input_tokens,
+            cache_read=u.cache_read,
+            output_tokens=u.output_tokens,
+            micros=micros,
+            detail=turn.detail,
+        )
+        return turn
+
+
+def _page(alert: str, labels: dict[str, str], all_firing: tuple[str, ...]) -> str:
+    shown = "\n".join(f"  {k}: {v}" for k, v in sorted(labels.items()))
+    others = ", ".join(a for a in all_firing if a != alert) or "none"
+    return f"PAGE: {alert}\n{shown}\nOther alerts firing: {others}\nInvestigate."

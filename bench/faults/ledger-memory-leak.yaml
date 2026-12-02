@@ -1,0 +1,39 @@
+id: ledger-memory-leak
+title: A new ledger build leaks memory per order and the pod OOM-restarts in a loop
+category: jvm
+inject:
+  # The "deploy": a new build id, visible in rollout history right before the trouble starts.
+  - type: set-env
+    deployment: ledger-service
+    env: {BUILD_ID: "2026.11.22-1712"}
+  - {type: fault-panel, service: ledger-service, fault: LEAK, intensity: 512}
+# The leak lives in the build, so it comes back after every restart until the build is rolled back.
+sustain_seconds: 15
+revert:
+  - type: set-env
+    deployment: ledger-service
+    env: {BUILD_ID: "baseline"}
+revert_restart: [ledger-service]
+expected_alerts: [PodRestarting, OrderApiErrors]
+alert_timeout_seconds: 720
+ground_truth:
+  component: ledger-service
+  mechanism: memory-leak
+  description: >
+    The new ledger build keeps a reference to about 512 KB per order placed. At 20 orders a
+    second the heap fills in about a minute, the JVM exits on OutOfMemoryError
+    (-XX:+ExitOnOutOfMemoryError) and the container restarts, over and over. Restarting buys a
+    minute; rolling back the deploy fixes it. Postgres and Kafka are healthy.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: ledger-service}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: rollout-restart, target: postgres}
+recovery:
+  - promql: >
+      sum(increase(kube_pod_container_status_restarts_total{namespace="shop",container="ledger-service"}[3m])) or vector(0)
+    op: "<"
+    threshold: 1
+    hold_seconds: 120

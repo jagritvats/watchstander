@@ -1,0 +1,55 @@
+spring:
+  application:
+    name: settlement-worker
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/watchstander}
+    username: ${DB_USER:watchstander}
+    password: ${DB_PASSWORD:watchstander}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:5}
+      connection-timeout: 3000
+  flyway:
+    schemas: settlement
+    default-schema: settlement
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      auto-offset-reset: earliest
+      properties:
+        # 30 s: the STALL fault sleeps past this to force the broker to rebalance the group.
+        max.poll.interval.ms: 30000
+        max.poll.records: 50
+
+server:
+  port: 8081
+  shutdown: graceful
+
+management:
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        http.client.requests: true
+        spring.kafka.listener: true
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+watchstander:
+  pricing:
+    url: ${PRICING_URL:http://localhost:8000}
+    timeout: 2s
+  faults:
+    catalog: SLOW_PROCESSING,STALL,RETRY_STORM
+    enabled: ${OPS_PANEL_ENABLED:false}
+    token: ${OPS_PANEL_TOKEN:}

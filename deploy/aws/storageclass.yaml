@@ -1,0 +1,22 @@
+# The EBS CSI add-on (deploy/terraform/aws/main.tf) installs the driver but no StorageClass, and
+# since EKS 1.30 the legacy gp2 class is no longer the default. demo.sh applies this before any
+# chart, so every PVC (Postgres, Kafka, Loki) gets an encrypted gp3 volume.
+#
+# The tags let `demo.sh down` find these volumes after the cluster is gone: they are created by
+# the driver, not by Terraform, so `terraform destroy` does not know about them.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer  # create the volume in the AZ the pod lands in
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  tagSpecification_1: "project=watchstander"
+  tagSpecification_2: "env=demo"
+  tagSpecification_3: "ttl=destroy-after-demo"

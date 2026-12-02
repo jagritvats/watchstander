@@ -1,0 +1,27 @@
+# Problems found only by running it
+
+Every item below passed the offline test suite (480+ tests) and failed on the first live bring-up
+on k3d, on 2026-12-02. Each one is listed as what was seen, why, and the fix.
+
+| # | What was seen | Cause | Fix |
+|---|---|---|---|
+| 1 | Every fault injection through the panel answered HTTP 500 | `fault-kit` is a plain library, so it was compiled without `-parameters`; Spring could not bind the unnamed `@PathVariable`/`@RequestParam` | Named the parameters; every module now compiles with `-parameters` (`49d7148`) |
+| 2 | No Alertmanager pod at all; alerts fired in Prometheus but went nowhere | The chart's default sub-route sends Watchdog to a `"null"` receiver, which our receiver list replaced; the operator rejected the whole config | Cleared the default sub-routes (`b78c6d5`) |
+| 3 | The load generator crash-looped, so the system had no traffic | k6 2.x removed `--no-summary` | `--summary-mode=disabled` (`b78c6d5`) |
+| 4 | `helm upgrade` of the shop chart was refused | Server-side apply cannot switch a Deployment to `Recreate` (the defaulted `rollingUpdate` stays), and a StatefulSet's `serviceName` is immutable | Deleted the objects once (the Postgres volume kept); written down in the repo notes (`b78c6d5`) |
+| 5 | A fault's injection failed with "connection refused" | k3d maps host ports only when a cluster is created; the new `postgres-proxy` port came later | `k3d cluster edit --port-add`; written down (`852ea69`) |
+| 6 | The no-incident control never paged | Measured: the settlement worker keeps pace at 520 orders/s and API latency stays flat, so no laptop-sized spike builds lag | The control now pages on a capacity alert (`OrderTrafficSurge`); the right answer is still to change nothing (`852ea69`) |
+| 7 | After a rollback, `PodRestarting` kept paging for ten minutes | The rule counted restarts of pods that no longer existed | Only pods that still exist are counted (`852ea69`) |
+| 8 | The pricing latency panel read in minutes; the heap panel had an unlabelled series | Cache lookups per second shared the seconds axis; the Kafka broker's JVM has no `application` label | Cache rates on their own right axis; broker excluded |
+| 9 | The new Kafka read tool could not work inside the cluster | It uses `kubectl exec`, which the agent's RBAC rightly does not grant | The in-cluster image turns those tools off; lag and offsets still come from Prometheus (`49d7148`) |
+| 10 | The oracle (a scripted perfect agent) scored 0.88 on `pricing-readiness-failing`: "new alerts after acting: OrderApiErrors" | The previous fault's fix restarted `postgres-proxy`; the old pod was still shutting down when the bench judged the system quiet, and when it exited at 14:54:23 it broke every ledger DB connection 30 s into the next fault | "Quiet" now also requires no terminating pods and no rollout in progress (`7428c1c`) |
+| 11 | Tempo on EKS kept restarting; no traces | OOM-killed at 512Mi by the start-up trace burst (on k3d it idles near 60Mi) | EKS overlay gives it 1Gi (`81cd674`) |
+
+Numbers behind item 6, from Prometheus during a three-minute 500/s burst:
+
+| t | orders/s | settled/s | lag | p95 |
+|---|---|---|---|---|
+| 30 s | 262 | 339 | 6 | 0.01 s |
+| 60 s | 315 | 257 | 1 | 2.89 s |
+| 120 s | 520 | 520 | 3 | 0.01 s |
+| 180 s | 520 | 520 | 4 | 0.00 s |

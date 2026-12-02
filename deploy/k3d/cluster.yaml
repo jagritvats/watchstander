@@ -1,0 +1,45 @@
+# One-node k3s cluster for the system under test. Every port is bound to 127.0.0.1 only.
+#   k3d cluster create --config deploy/k3d/cluster.yaml
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: watchstander
+servers: 1
+agents: 0
+# Without this, k3d on Docker Desktop writes host.docker.internal into the kubeconfig, which can
+# resolve to the LAN address and be refused.
+kubeAPI:
+  host: "127.0.0.1"
+  hostIP: "127.0.0.1"
+  hostPort: "6550"
+ports:
+  # system under test (the bench runner reaches the fault panels through these)
+  - port: 127.0.0.1:30080:30080   # ledger-service
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30081:30081   # settlement-worker
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30800:30800   # pricing-api
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30474:30474   # redis-proxy control API
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30475:30475   # postgres-proxy control API
+    nodeFilters: [server:0]
+  # observability (the agent's read tools, and you)
+  - port: 127.0.0.1:30300:30300   # grafana
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30900:30900   # prometheus
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30930:30930   # alertmanager
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30100:30100   # loki
+    nodeFilters: [server:0]
+  - port: 127.0.0.1:30200:30200   # tempo
+    nodeFilters: [server:0]
+options:
+  k3s:
+    extraArgs:
+      - arg: --disable=traefik
+        nodeFilters: [server:*]
+  kubeconfig:
+    updateDefaultKubeconfig: true
+    switchCurrentContext: true

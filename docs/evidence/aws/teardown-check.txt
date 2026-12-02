@@ -1,0 +1,14 @@
+# AWS teardown check, ap-south-1, 2026-12-02T15:27:18Z
+Terraform: Destroy complete! Resources: 72 destroyed.
+
+  EKS clusters                       none
+  EC2 instances (not terminated)     none
+  NAT gateways (live)                none
+  Elastic IPs                        none
+  EBS volumes                        none
+  Load balancers (v2)                none
+  Load balancers (classic)           none
+  VPCs tagged project=watchstander   none
+  ECR repositories                   none
+  Log groups /aws/eks/watchstander*  none
+  KMS keys pending deletion (not billed) 4 keys in region

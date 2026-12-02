@@ -1,0 +1,8 @@
+apply plugin: 'java-library'
+
+dependencies {
+	api 'org.springframework.boot:spring-boot-autoconfigure'
+	api 'org.springframework:spring-webmvc'
+	compileOnly 'jakarta.servlet:jakarta.servlet-api'
+	api 'io.micrometer:micrometer-core'
+}

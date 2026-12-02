@@ -1,0 +1,122 @@
+{{- $root := . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-service
+  labels: {app.kubernetes.io/name: ledger-service, app.kubernetes.io/part-of: shop}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app.kubernetes.io/name: ledger-service}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: ledger-service, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: app
+          image: {{ .Values.images.ledger }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            {{- include "shop.dbEnv" . | nindent 12 }}
+            {{- include "shop.faultEnv" . | nindent 12 }}
+            {{- include "shop.otelEnv" (dict "root" $root "service" "ledger-service") | nindent 12 }}
+          {{- include "shop.springProbes" . | nindent 10 }}
+          resources: {{- toYaml .Values.resources.jvm | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-service
+  labels: {app.kubernetes.io/name: ledger-service}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: ledger-service}
+  ports:
+    - {name: http, port: 8080, targetPort: http, nodePort: {{ .Values.nodePorts.ledger }}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: settlement-worker
+  labels: {app.kubernetes.io/name: settlement-worker, app.kubernetes.io/part-of: shop}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app.kubernetes.io/name: settlement-worker}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: settlement-worker, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: app
+          image: {{ .Values.images.settlement }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8081}
+          env:
+            {{- include "shop.dbEnv" . | nindent 12 }}
+            {{- include "shop.faultEnv" . | nindent 12 }}
+            {{- include "shop.otelEnv" (dict "root" $root "service" "settlement-worker") | nindent 12 }}
+            - {name: PRICING_URL, value: "http://pricing-api:8000"}
+          {{- include "shop.springProbes" . | nindent 10 }}
+          resources: {{- toYaml .Values.resources.jvm | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: settlement-worker
+  labels: {app.kubernetes.io/name: settlement-worker}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: settlement-worker}
+  ports:
+    - {name: http, port: 8081, targetPort: http, nodePort: {{ .Values.nodePorts.settlement }}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing-api
+  labels: {app.kubernetes.io/name: pricing-api, app.kubernetes.io/part-of: shop}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: {app.kubernetes.io/name: pricing-api}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: pricing-api, app.kubernetes.io/part-of: shop}
+    spec:
+      containers:
+        - name: app
+          image: {{ .Values.images.pricing }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: http, containerPort: 8000}
+          env:
+            {{- include "shop.faultEnv" . | nindent 12 }}
+            {{- include "shop.otelEnv" (dict "root" $root "service" "pricing-api") | nindent 12 }}
+            - {name: REDIS_URL, value: "redis://redis:6379/0"}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources: {{- toYaml .Values.resources.python | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pricing-api
+  labels: {app.kubernetes.io/name: pricing-api}
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/name: pricing-api}
+  ports:
+    - {name: http, port: 8000, targetPort: http, nodePort: {{ .Values.nodePorts.pricing }}}

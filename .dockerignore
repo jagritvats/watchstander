@@ -1,0 +1,12 @@
+# Root build context (agent image). Keep it to what the image needs.
+.git
+.venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+apps/*/build
+apps/.gradle
+runs
+docs
+deploy
+.github

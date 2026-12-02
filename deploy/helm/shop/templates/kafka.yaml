@@ -1,0 +1,74 @@
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual
+  labels:
+    strimzi.io/cluster: {{ .Values.kafka.cluster }}
+spec:
+  replicas: 1
+  roles: [controller, broker]
+  storage:
+    type: persistent-claim
+    size: {{ .Values.kafka.storage }}
+    {{- with .Values.kafka.storageClass }}
+    class: {{ . }}
+    {{- end }}
+    deleteClaim: true
+  jvmOptions:
+    "-Xms": 256m
+    "-Xmx": 512m
+  resources:
+    requests: {cpu: 100m, memory: 768Mi}
+    limits: {memory: 1Gi}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: {{ .Values.kafka.cluster }}
+spec:
+  kafka:
+    version: {{ .Values.kafka.version }}
+    listeners:
+      - name: plain
+        port: 9092
+        type: internal
+        tls: false
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      auto.create.topics.enable: true
+    metricsConfig:
+      type: strimziMetricsReporter
+      values:
+        allowList:
+          - "kafka_server.*"
+          - "kafka_network.*"
+          - "kafka_log.*"
+          - "kafka_controller.*"
+  kafkaExporter:
+    groupRegex: ".*"
+    topicRegex: ".*"
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 96Mi}
+  entityOperator:
+    topicOperator:
+      resources:
+        requests: {cpu: 20m, memory: 192Mi}
+        limits: {memory: 320Mi}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: orders-placed
+  labels:
+    strimzi.io/cluster: {{ .Values.kafka.cluster }}
+spec:
+  topicName: orders.placed
+  partitions: 3
+  replicas: 1
+  config:
+    retention.ms: 86400000

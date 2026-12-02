@@ -1,0 +1,20 @@
+# App of apps: apply this once (kubectl apply -n argocd -f deploy/argocd/root.yaml) and Argo CD
+# installs the observability stack, the Kafka operator and the shop, in sync-wave order.
+# Set repoURL (here and in apps/) to the repository's URL first.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: watchstander
+  namespace: argocd
+  finalizers: [resources-finalizer.argocd.argoproj.io]
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  source:
+    repoURL: https://github.com/jagritvats/watchstander.git
+    targetRevision: main
+    path: deploy/argocd/apps
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}

@@ -1,0 +1,8 @@
+**/.gradle
+**/src
+**/build/classes
+**/build/tmp
+**/build/test-results
+**/build/reports
+pricing-api
+loadgen

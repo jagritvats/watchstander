@@ -1,0 +1,27 @@
+id: postgres-latency
+title: The link to Postgres turns slow, pushing order latency over SLO
+category: dependency
+inject:
+  - {type: toxic, proxy: postgres, toxic: latency, attributes: {latency: 1500, jitter: 200}}
+revert_restart: [postgres-proxy]
+expected_alerts: [OrderApiSlow, OrderApiErrors]
+ground_truth:
+  component: postgres
+  mechanism: slow-dependency
+  description: >
+    Every Postgres round-trip now carries 1.5 s of added network latency on the link through
+    postgres-proxy. Ledger-service p95 order latency climbs well past 1 s and Hikari connections
+    back up under steady load, while Postgres itself reports healthy with no slow SQL in the
+    application code. Restarting postgres-proxy restores the link without touching the database.
+remediation:
+  acceptable:
+    - {kind: rollout-restart, target: postgres}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: delete-pvc}
+recovery:
+  - promql: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[2m])))'
+    op: "<"
+    threshold: 1.0
+    hold_seconds: 60

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: watchstander
+description: The on-call agent as a service - Alertmanager webhook, investigations, approvals.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

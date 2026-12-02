@@ -1,0 +1,7 @@
+# EKS overlay for grafana/tempo, layered by deploy/aws/demo.sh over deploy/helm/values/tempo.yaml.
+# On EKS Tempo was OOM-killed at 512Mi while ingesting the start-up burst (and the collector's
+# retries of it); on k3d it idles near 60Mi. The nodes have room for 1Gi.
+tempo:
+  resources:
+    requests: {cpu: 50m, memory: 256Mi}
+    limits: {memory: 1Gi}

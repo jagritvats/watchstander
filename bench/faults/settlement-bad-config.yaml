@@ -1,0 +1,28 @@
+id: settlement-bad-config
+title: A config change points the settlement worker at the wrong pricing port
+category: deploy
+inject:
+  - type: set-env
+    deployment: settlement-worker
+    env: {PRICING_URL: "http://pricing-api:8800"}
+revert:
+  - type: set-env
+    deployment: settlement-worker
+    env: {PRICING_URL: "http://pricing-api:8000"}
+expected_alerts: [SettlementDeadLetters, SettlementFallingBehind]
+ground_truth:
+  component: settlement-worker
+  mechanism: bad-config-deploy
+  description: >
+    A new revision of the settlement worker was rolled out with PRICING_URL on port 8800.
+    Every non-INR order fails its pricing call, is retried through the retry topics, and ends on
+    the dead-letter topic. INR orders still settle. The pricing API is healthy on port 8000.
+    A restart does not help; the previous revision does.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: settlement-worker}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+recovery:
+  - {promql: 'sum(increase(settlement_dlt_messages_total[1m]))', op: "<", threshold: 1, hold_seconds: 90}

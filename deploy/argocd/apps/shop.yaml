@@ -1,0 +1,27 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: shop
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  finalizers: [resources-finalizer.argocd.argoproj.io]
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: shop
+  source:
+    repoURL: https://github.com/jagritvats/watchstander.git
+    targetRevision: main
+    path: deploy/helm/shop
+    helm:
+      releaseName: shop
+      # The fault token never lives in git. Create it once, out of band:
+      #   kubectl -n shop create secret generic shop-ops-gitops --from-literal=token=$(openssl rand -hex 32)
+      valuesObject:
+        faults:
+          existingSecret: shop-ops-gitops
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]

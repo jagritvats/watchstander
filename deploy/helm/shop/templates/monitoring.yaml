@@ -1,0 +1,40 @@
+{{- range $svc, $path := dict "ledger-service" "/actuator/prometheus" "settlement-worker" "/actuator/prometheus" "pricing-api" "/metrics" }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $svc }}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: {{ $svc }}}
+  endpoints:
+    - port: http
+      path: {{ $path }}
+      interval: 15s
+---
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: postgres
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: postgres}
+  endpoints:
+    - port: metrics
+      interval: 15s
+---
+# Brokers (Strimzi metrics reporter) and kafka-exporter (consumer lag) both expose tcp-prometheus.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: kafka
+spec:
+  selector:
+    matchExpressions:
+      - key: strimzi.io/kind
+        operator: In
+        values: [Kafka]
+  podMetricsEndpoints:
+    - port: tcp-prometheus
+      path: /metrics
+      interval: 15s

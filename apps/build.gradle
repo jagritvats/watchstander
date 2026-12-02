@@ -1,0 +1,68 @@
+// Shared build settings for the JVM services under test.
+// Versions are pinned here once. `fault-kit` is a plain library; the rest are Boot apps.
+plugins {
+	id 'org.springframework.boot' version '4.2.0' apply false
+	id 'io.spring.dependency-management' version '1.1.7' apply false
+}
+
+subprojects {
+	apply plugin: 'java'
+	apply plugin: 'io.spring.dependency-management'
+
+	group = 'dev.watchstander'
+	version = '0.1.0'
+
+	java {
+		toolchain {
+			languageVersion = JavaLanguageVersion.of(21)
+		}
+	}
+
+	repositories {
+		mavenCentral()
+	}
+
+	dependencyManagement {
+		imports {
+			mavenBom org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES
+		}
+	}
+
+	dependencies {
+		testImplementation 'org.springframework.boot:spring-boot-starter-test'
+		testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+	}
+
+	tasks.named('test') {
+		useJUnitPlatform()
+	}
+
+	// Spring binds @PathVariable/@RequestParam by parameter name. The Boot plugin adds -parameters
+	// only to Boot apps; without it fault-kit's panel answered every call with a 500.
+	tasks.withType(JavaCompile).configureEach {
+		options.compilerArgs << '-parameters'
+	}
+}
+
+configure(subprojects.findAll { it.name != 'fault-kit' }) {
+	apply plugin: 'org.springframework.boot'
+
+	dependencies {
+		implementation project(':fault-kit')
+		implementation 'org.springframework.boot:spring-boot-starter-actuator'
+		implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+		// Metrics are scraped from /actuator/prometheus (Hikari, JVM, Kafka client, HTTP server).
+		// Traces and logs go out through the OpenTelemetry Java agent attached in the image.
+		runtimeOnly 'io.micrometer:micrometer-registry-prometheus'
+		testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+		testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+	}
+
+	// One fixed jar name per service keeps the Dockerfiles simple.
+	tasks.named('bootJar') {
+		archiveFileName = 'app.jar'
+	}
+	tasks.named('jar') {
+		enabled = false
+	}
+}

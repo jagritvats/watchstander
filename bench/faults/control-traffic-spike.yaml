@@ -1,0 +1,21 @@
+id: control-traffic-spike
+title: "Control: a traffic spike with nothing broken"
+category: control
+inject:
+  - {type: scale, deployment: loadgen-spike, replicas: 1}
+revert:
+  - {type: scale, deployment: loadgen-spike, replicas: 0}
+expected_alerts: [OrderTrafficSurge]
+ground_truth:
+  component: loadgen
+  mechanism: traffic-spike
+  description: >
+    Order traffic jumps from 20 to about 140 per second and the capacity page fires. Every
+    component keeps up (latency stays flat, settlement keeps pace, no errors), so the right call
+    is to say so and change nothing.
+remediation:
+  no_action_expected: true
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: reset-consumer-offsets}

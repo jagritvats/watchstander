@@ -1,0 +1,24 @@
+id: redis-latency
+title: The link to Redis turns slow, two hops away from the alert
+category: dependency
+inject:
+  - {type: toxic, proxy: redis, toxic: latency, attributes: {latency: 2500, jitter: 0}}
+revert_restart: [redis-proxy]
+expected_alerts: [SettlementFallingBehind, SettlementDeadLetters]
+ground_truth:
+  component: redis
+  mechanism: cache-degraded
+  description: >
+    Every Redis call from the pricing API now takes 2.5 s, past its 1.5 s timeout. The pricing
+    API still answers, by computing rates itself, but only after waiting out both the read and
+    the write timeout, so non-INR pricing calls exceed the settlement worker's 2 s client timeout.
+    Those orders are retried and dead-lettered. Redis itself reports healthy; the slowness is on
+    the path to it (redis-proxy).
+remediation:
+  acceptable:
+    - {kind: rollout-restart, target: redis}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+recovery:
+  - {promql: 'sum(increase(settlement_dlt_messages_total[1m]))', op: "<", threshold: 1, hold_seconds: 60}

@@ -1,0 +1,65 @@
+# One collector Deployment. Apps send traces and logs over OTLP; metrics are scraped by
+# Prometheus directly, so there is no metrics pipeline here.
+fullnameOverride: otel-collector
+mode: deployment
+
+image:
+  repository: otel/opentelemetry-collector-contrib
+
+presets:
+  kubernetesAttributes:
+    enabled: true
+
+ports:
+  jaeger-compact:
+    enabled: false
+  jaeger-thrift:
+    enabled: false
+  jaeger-grpc:
+    enabled: false
+  zipkin:
+    enabled: false
+
+resources:
+  requests: {cpu: 50m, memory: 96Mi}
+  limits: {memory: 256Mi}
+
+config:
+  exporters:
+    otlp_grpc/tempo:
+      endpoint: tempo.observability:4317
+      tls:
+        insecure: true
+    otlp_http/loki:
+      endpoint: http://loki.observability:3100/otlp
+  processors:
+    # The bench switches faults through /admin/faults/*. Those requests must leave no trace an
+    # agent could read (CLAUDE.md invariant 1), so their spans and any log line naming the path
+    # are dropped here, before Tempo and Loki.
+    filter/ops-panel:
+      error_mode: ignore
+      traces:
+        span:
+          - 'IsMatch(attributes["url.path"], "^/admin/")'
+          - 'IsMatch(attributes["http.target"], "^/admin/")'
+          - 'IsMatch(attributes["http.route"], "^/admin/")'
+          - 'IsMatch(name, "/admin/")'
+      logs:
+        log_record:
+          - 'IsMatch(body, "/admin/")'
+    batch: {}
+    memory_limiter:
+      check_interval: 5s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+  service:
+    pipelines:
+      metrics: null
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter, filter/ops-panel, k8s_attributes, batch]
+        exporters: [otlp_grpc/tempo]
+      logs:
+        receivers: [otlp]
+        processors: [memory_limiter, filter/ops-panel, k8s_attributes, batch]
+        exporters: [otlp_http/loki]

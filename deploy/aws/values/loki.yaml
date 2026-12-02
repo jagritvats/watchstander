@@ -1,0 +1,4 @@
+# EKS overlay for grafana/loki, layered by deploy/aws/demo.sh over deploy/helm/values/loki.yaml.
+singleBinary:
+  persistence:
+    storageClass: gp3

@@ -1,0 +1,35 @@
+image:
+  repository: watchstander/agent
+  tag: dev
+  pullPolicy: IfNotPresent
+
+# Namespace the agent investigates and may act in.
+targetNamespace: shop
+
+model:
+  provider: anthropic        # anthropic | openai-compat
+  name: claude-opus-5-5
+  effort: medium
+  baseUrl: ""                # openai-compat only
+  # Paid model calls are refused unless this is true. Turning it on is a spending decision.
+  allowCloud: false
+  # Secret with key ANTHROPIC_API_KEY (or OPENAI_COMPAT_API_KEY); created out of band, never in git.
+  apiKeySecret: ""
+
+# read-only | approve-all | auto-tier1 (see agent/watchstander/policy.py)
+mode: approve-all
+maxUsdPerIncident: "1.00"
+
+# The deployments the agent may restart, roll back or scale. Mirrors policy.TARGETS: RBAC is a
+# second lock behind the policy, so a policy bug still cannot touch anything else.
+actionableDeployments:
+  - ledger-service
+  - settlement-worker
+  - pricing-api
+  - redis-proxy
+  - loadgen
+  - loadgen-spike
+
+resources:
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {memory: 384Mi}

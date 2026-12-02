@@ -1,0 +1,13 @@
+# EKS overlay for deploy/helm/shop, layered by deploy/aws/demo.sh over the chart defaults.
+#
+# Image references are not in this file: they carry the account's ECR registry and a content tag
+# (the repositories are tag-immutable), so demo.sh writes them to runs/aws-demo/images.yaml at
+# `up` time and passes that file after this one.
+#
+# Services stay NodePort as on k3d. On EKS that opens no load balancer (nothing is billed for it)
+# and the nodes sit in private subnets, so the way in is `demo.sh forward` (kubectl port-forward).
+postgres:
+  storageClass: gp3
+
+kafka:
+  storageClass: gp3

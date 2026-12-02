@@ -1,0 +1,78 @@
+# Symptom-level alerts, the way a real rotation pages: they say what users or the business
+# feel, never which component is broken. Finding the cause is the on-call agent's job.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: shop-slos
+spec:
+  groups:
+    - name: shop.orders
+      rules:
+        - alert: OrderApiErrors
+          expr: |
+            sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",status=~"5.."}[2m]))
+              /
+            sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders"}[2m]))
+              > 0.05
+          for: 1m
+          labels: {severity: page, service: ledger-service}
+          annotations:
+            summary: More than 5% of order requests are failing.
+        - alert: OrderApiSlow
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[2m]))
+            ) > 1
+          for: 2m
+          labels: {severity: page, service: ledger-service}
+          annotations:
+            summary: 95th percentile order latency is above 1 second.
+        - alert: OrderTrafficSurge
+          # A capacity page: traffic far above normal (about 20 a second). It says nothing about
+          # whether anything is broken; that is for whoever is on call to find out.
+          expr: sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders"}[2m])) > 100
+          for: 2m
+          labels: {severity: page, service: ledger-service}
+          annotations:
+            summary: Order traffic is more than five times its normal rate.
+    - name: shop.settlement
+      rules:
+        - alert: SettlementLagGrowing
+          expr: sum(kafka_consumergroup_lag{topic="orders.placed"}) > 200
+          for: 2m
+          labels: {severity: page, service: settlement-worker}
+          annotations:
+            summary: More than 200 placed orders are waiting to be settled.
+        - alert: SettlementDeadLetters
+          expr: sum(increase(settlement_dlt_messages_total[5m])) > 5
+          labels: {severity: page, service: settlement-worker}
+          annotations:
+            summary: Order events are being dead-lettered and will not settle without intervention.
+        - alert: SettlementFallingBehind
+          expr: |
+            sum(rate(settlement_orders_settled_total[3m]))
+              < 0.5 * sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",method="POST",status="201"}[3m]))
+            and
+            sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",method="POST",status="201"}[3m])) > 1
+          for: 3m
+          labels: {severity: page, service: settlement-worker}
+          annotations:
+            summary: Orders are settling at less than half the rate they are placed.
+    - name: shop.platform
+      rules:
+        - alert: PodRestarting
+          # Only pods that still exist: a replaced pod's restarts would otherwise page for 10 minutes.
+          expr: |
+            (sum by (pod) (increase(kube_pod_container_status_restarts_total{namespace="shop"}[10m])) > 2)
+              and on (pod) kube_pod_info{namespace="shop"}
+          labels: {severity: page, service: platform}
+          annotations:
+            summary: "Pod {{ "{{" }} $labels.pod {{ "}}" }} restarted more than twice in 10 minutes."
+        - alert: DeploymentUnavailable
+          expr: |
+            kube_deployment_status_replicas_available{namespace="shop"}
+              < kube_deployment_spec_replicas{namespace="shop"}
+          for: 3m
+          labels: {severity: page, service: platform}
+          annotations:
+            summary: "Deployment {{ "{{" }} $labels.deployment {{ "}}" }} has fewer available replicas than desired."

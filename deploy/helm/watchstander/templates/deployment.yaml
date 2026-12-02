@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: watchstander
+  labels: {app: watchstander}
+spec:
+  replicas: 1  # incidents and approvals live in memory; one replica owns them
+  selector:
+    matchLabels: {app: watchstander}
+  template:
+    metadata:
+      labels: {app: watchstander}
+    spec:
+      serviceAccountName: watchstander
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: watchstander
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --provider={{ .Values.model.provider }}
+            - --model={{ .Values.model.name }}
+            - --effort={{ .Values.model.effort }}
+            - --mode={{ .Values.mode }}
+            - --max-usd={{ .Values.maxUsdPerIncident }}
+            {{- if .Values.model.baseUrl }}
+            - --base-url={{ .Values.model.baseUrl }}
+            {{- end }}
+            {{- if .Values.model.allowCloud }}
+            - --allow-cloud
+            {{- end }}
+          {{- if .Values.model.apiKeySecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.model.apiKeySecret }}
+          {{- end }}
+          ports:
+            - {name: http, containerPort: 8090}
+          readinessProbe:
+            httpGet: {path: /incidents, port: http}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: watchstander
+spec:
+  selector: {app: watchstander}
+  ports:
+    - {name: http, port: 8090, targetPort: http}

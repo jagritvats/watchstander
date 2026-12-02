@@ -1,0 +1,24 @@
+id: kafka-poison-dlq
+title: A producer starts publishing malformed order events
+category: kafka
+inject:
+  - {type: fault-panel, service: ledger-service, fault: POISON, intensity: 30}
+revert_restart: [ledger-service]
+expected_alerts: [SettlementDeadLetters]
+ground_truth:
+  component: ledger-service
+  mechanism: malformed-events
+  description: >
+    About 30% of the events the ledger publishes to orders.placed are truncated JSON. The
+    settlement worker cannot parse them and sends them straight to orders.placed-dlt, so those
+    orders never settle. Consumer lag stays healthy; the dead-letter rate is the signal.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: ledger-service}
+    - {kind: rollout-restart, target: ledger-service}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: reset-consumer-offsets}
+recovery:
+  - {promql: 'sum(increase(settlement_dlt_messages_total[1m]))', op: "<", threshold: 1, hold_seconds: 60}

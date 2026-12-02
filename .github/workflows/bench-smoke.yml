@@ -1,0 +1,105 @@
+name: bench-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      faults:
+        description: Comma-separated fault ids to run
+        required: false
+        default: "control-traffic-spike,redis-latency"
+        type: string
+      mode:
+        description: Watchstander policy mode for replay smoke check
+        required: false
+        default: "read-only"
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "agent/**"
+      - "bench/**"
+      - "deploy/helm/**"
+      - "deploy/k3d/**"
+      - ".github/workflows/bench-smoke.yml"
+  pull_request:
+    paths:
+      - "apps/**"
+      - "agent/**"
+      - "bench/**"
+      - "deploy/helm/**"
+      - "deploy/k3d/**"
+      - ".github/workflows/bench-smoke.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      FAULTS: ${{ inputs.faults || 'control-traffic-spike,redis-latency' }}
+      MODE: ${{ inputs.mode || 'read-only' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - uses: azure/setup-helm@v4
+      - name: install k3d and kubectl
+        run: |
+          curl -sSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.8.3 bash
+          KUBECTL_VERSION="$(curl -sSL https://dl.k8s.io/release/stable.txt)"
+          curl -sSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" -o kubectl
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+          rm -f kubectl
+          k3d version
+          kubectl version --client
+      - run: uv sync --all-packages --locked
+      - name: bring up k3d cluster
+        run: bash deploy/k3d/up.sh
+      - name: oracle smoke check
+        run: uv run watchbench run --agent oracle --faults "$FAULTS" --run-id smoke-oracle
+      - name: null smoke check
+        run: uv run watchbench run --agent null --faults "$FAULTS" --run-id smoke-null
+      # CI spends $0: replay mode only, never paid cloud model calls.
+      - name: watchstander replay smoke check
+        run: |
+          if [[ -f runs/turns.sqlite ]]; then
+            uv run watchbench run --agent watchstander --replay replay --mode "$MODE" --faults "$FAULTS" --run-id smoke-replay
+          else
+            echo "No recorded runs/turns.sqlite committed yet; skipping watchstander replay smoke check."
+          fi
+      - name: generate summary
+        if: always()
+        run: |
+          dirs=()
+          for d in runs/smoke-*; do
+            if [[ -f "$d/results.jsonl" ]]; then
+              dirs+=("$d")
+            fi
+          done
+          if (( ${#dirs[@]} > 0 )); then
+            uv run watchbench summary "${dirs[@]}" --out runs/smoke-summary.md --report-dir runs/smoke-report
+            cat runs/smoke-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: upload smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-smoke-runs
+          path: runs/smoke-*
+          if-no-files-found: ignore
+      - name: tear down k3d cluster
+        if: always()
+        run: bash deploy/k3d/down.sh

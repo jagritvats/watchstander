@@ -1,0 +1,6 @@
+apiVersion: v2
+name: shop
+description: The system under test for watchbench - ledger, settlement, pricing, and their data stores.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

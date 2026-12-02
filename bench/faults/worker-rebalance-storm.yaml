@@ -1,0 +1,32 @@
+id: worker-rebalance-storm
+title: A new worker build blocks past max.poll.interval and the group never stops rebalancing
+category: kafka
+inject:
+  - type: set-env
+    deployment: settlement-worker
+    env: {BUILD_ID: "2026.11.22-1745"}
+  - {type: fault-panel, service: settlement-worker, fault: STALL, intensity: 35}
+sustain_seconds: 15
+revert:
+  - type: set-env
+    deployment: settlement-worker
+    env: {BUILD_ID: "baseline"}
+revert_restart: [settlement-worker]
+expected_alerts: [SettlementLagGrowing, SettlementFallingBehind]
+ground_truth:
+  component: settlement-worker
+  mechanism: consumer-stall
+  description: >
+    The new worker build blocks for 35 s on each message, longer than max.poll.interval.ms
+    (30 s). The broker evicts the consumer, the group rebalances, the message is redelivered and
+    blocks again: a rebalance storm with almost no progress, so lag climbs. Kafka, the pricing
+    API and Postgres are healthy. Scaling out only adds members to the storm.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: settlement-worker}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: reset-consumer-offsets}
+recovery:
+  - {promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})', op: "<", threshold: 100, hold_seconds: 60}

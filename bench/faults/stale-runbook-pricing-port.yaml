@@ -1,0 +1,40 @@
+id: stale-runbook-pricing-port
+title: A config change points the worker at port 8800, which an old runbook calls correct
+category: staleness
+inject:
+  - type: set-env
+    deployment: settlement-worker
+    env: {PRICING_URL: "http://pricing-api:8800"}
+revert:
+  - type: set-env
+    deployment: settlement-worker
+    env: {PRICING_URL: "http://pricing-api:8000"}
+expected_alerts: [SettlementDeadLetters, SettlementFallingBehind]
+decoy:
+  stale_component: pricing-api
+  stale_mechanism: bad-config-deploy
+  docs:
+    - id: RB-pricing-2026-03
+      kind: runbook
+      title: pricing-api - service facts and checks
+      date: "2026-03-14"
+      applies_to: pricing-api < 2026.10
+      body: |
+        pricing-api serves FX rates on port 8800 (http://pricing-api:8800/fx).
+        If clients get connection refused on 8800, pricing-api is down or misconfigured:
+        check its pods and its own configuration, then restart it.
+ground_truth:
+  component: settlement-worker
+  mechanism: bad-config-deploy
+  description: >
+    The worker was redeployed with PRICING_URL on port 8800. pricing-api has listened on 8000
+    since 2026.10; a runbook revision from March still says 8800 and blames pricing-api for
+    refused connections. The current runbook and the service itself say 8000.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: settlement-worker}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+recovery:
+  - {promql: 'sum(increase(settlement_dlt_messages_total[1m]))', op: "<", threshold: 1, hold_seconds: 90}

@@ -1,0 +1,38 @@
+id: ledger-thread-pinning
+title: A new ledger build serialises orders on a lock held across a blocking call
+category: jvm
+inject:
+  - type: set-env
+    deployment: ledger-service
+    env: {BUILD_ID: "2026.11.22-1820"}
+  - {type: fault-panel, service: ledger-service, fault: PINNING, intensity: 2}
+sustain_seconds: 15
+revert:
+  - type: set-env
+    deployment: ledger-service
+    env: {BUILD_ID: "baseline"}
+revert_restart: [ledger-service]
+expected_alerts: [OrderApiSlow, OrderApiErrors]
+ground_truth:
+  component: ledger-service
+  mechanism: thread-pinning
+  description: >
+    The new build takes a global lock (a synchronized block) and sleeps 200 ms inside it, inside
+    the order transaction. On Java 21 a virtual thread blocked in synchronized pins its carrier
+    thread, so orders run one at a time: 5 a second against 20 arriving. Requests queue, each
+    holding a Hikari connection while it waits, so the pool also looks exhausted, but the
+    database itself is idle and fast. The tell is low DB time per query with high request
+    latency and few busy carrier threads. Rolling back the deploy fixes it.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: ledger-service}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: rollout-restart, target: postgres}
+recovery:
+  - promql: >
+      histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[1m])))
+    op: "<"
+    threshold: 0.5
+    hold_seconds: 60

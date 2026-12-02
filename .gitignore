@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+
+# Java / Gradle
+.gradle/
+build/
+!apps/gradle/wrapper/gradle-wrapper.jar
+*.class
+out/
+.idea/
+*.iml
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+.terraform.lock.hcl.bak
+
+# Local runs and secrets
+.env
+.env.*
+!.env.example
+runs/
+.cache/
+*.kubeconfig
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/

@@ -1,0 +1,68 @@
+name: infra
+
+on:
+  push:
+    branches: [main]
+    paths: ["deploy/**", ".github/workflows/infra.yml"]
+  pull_request:
+    paths: ["deploy/**", ".github/workflows/infra.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: deploy/terraform/aws
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      # No backend and no credentials: CI checks the code, it never plans against an account.
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - uses: terraform-linters/setup-tflint@v4
+      - run: tflint --init && tflint --format compact
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  checkov:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: deploy/terraform/aws
+          framework: terraform
+          quiet: true
+          # CKV_AWS_39: the API endpoint is public on purpose (a laptop drives the demo), but
+          # limited to admin_cidrs, which refuses 0.0.0.0/0 (see variables.tf).
+          skip_check: CKV_AWS_39
+
+  charts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v4
+      - name: install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /usr/local/bin kubeconform
+      - run: helm lint deploy/helm/shop --set faults.token=ci
+      - run: |
+          helm template shop deploy/helm/shop --set faults.token=ci \
+            | kubeconform -strict -ignore-missing-schemas -summary
+      - name: shop with the EKS overlay (deploy/aws)
+        run: |
+          helm template shop deploy/helm/shop --set faults.token=ci -f deploy/aws/values/shop.yaml \
+            --set images.ledger=123456789012.dkr.ecr.ap-south-1.amazonaws.com/watchstander/ledger-service:dev-ci \
+            | kubeconform -strict -ignore-missing-schemas -summary
+          kubeconform -strict -summary deploy/aws/storageclass.yaml
+      - run: helm lint deploy/helm/watchstander
+      - run: helm template ws deploy/helm/watchstander | kubeconform -strict -ignore-missing-schemas -summary
+      - name: argocd manifests
+        run: kubeconform -strict -ignore-missing-schemas -summary deploy/argocd
+      - name: demo script syntax
+        run: bash -n deploy/aws/demo.sh

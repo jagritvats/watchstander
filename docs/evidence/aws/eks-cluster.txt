@@ -1,0 +1,63 @@
+# EKS demo cluster, captured 2026-12-02T15:00:20Z
+
+$ kubectl config current-context
+watchstander-demo
+
+$ kubectl get nodes -o wide
+NAME                                          STATUS   ROLES    AGE   VERSION                INTERNAL-IP    EXTERNAL-IP   OS-IMAGE                        KERNEL-VERSION                     CONTAINER-RUNTIME
+ip-10-40-36-120.ap-south-1.compute.internal   Ready    <none>   11m   v1.34.12-eks-9adbfea   10.40.36.120   <none>        Amazon Linux 2023.12.20261118   6.12.115-140.210.amzn2023.x86_64   containerd://2.3.7+unknown
+ip-10-40-9-168.ap-south-1.compute.internal    Ready    <none>   11m   v1.34.12-eks-9adbfea   10.40.9.168    <none>        Amazon Linux 2023.12.20261118   6.12.115-140.210.amzn2023.x86_64   containerd://2.3.7+unknown
+
+$ kubectl get pods -A
+NAMESPACE       NAME                                       READY   STATUS    RESTARTS        AGE
+kube-system     aws-node-2pj5c                             2/2     Running   0               11m
+kube-system     aws-node-qmwrk                             2/2     Running   0               11m
+kube-system     coredns-58f8b9d5f5-chndq                   1/1     Running   0               10m
+kube-system     coredns-58f8b9d5f5-xwr5d                   1/1     Running   0               10m
+kube-system     ebs-csi-controller-6d75657c46-28jr8        6/6     Running   8 (9m37s ago)   10m
+kube-system     ebs-csi-controller-6d75657c46-j2tz5        6/6     Running   4 (9m52s ago)   10m
+kube-system     ebs-csi-node-22l2z                         3/3     Running   0               10m
+kube-system     ebs-csi-node-656gk                         3/3     Running   0               10m
+kube-system     eks-pod-identity-agent-p5jjq               1/1     Running   0               11m
+kube-system     eks-pod-identity-agent-xjcmv               1/1     Running   0               11m
+kube-system     kube-proxy-97gw6                           1/1     Running   0               10m
+kube-system     kube-proxy-rvcdl                           1/1     Running   0               10m
+observability   alertmanager-kps-alertmanager-0            2/2     Running   0               7m12s
+observability   kps-grafana-844978fc8f-gs6nj               3/3     Running   0               7m18s
+observability   kps-kube-state-metrics-78895c7c96-7q7wj    1/1     Running   0               7m18s
+observability   kps-operator-68576fcb5-2t2qh               1/1     Running   0               7m18s
+observability   loki-0                                     2/2     Running   0               6m4s
+observability   otel-collector-76cbd7ffb6-pwk82            1/1     Running   0               4m13s
+observability   prometheus-kps-prometheus-0                2/2     Running   0               7m13s
+observability   tempo-0                                    1/1     Running   0               5m6s
+shop            events-dual-0                              1/1     Running   0               2m53s
+shop            events-entity-operator-77d7f8ddc7-kz7p6    1/1     Running   0               113s
+shop            events-kafka-exporter-594579fb7c-ks25q     1/1     Running   0               82s
+shop            ledger-service-64fbdf4c95-cmx8r            1/1     Running   0               3m6s
+shop            loadgen-668774ffcb-rstd5                   1/1     Running   0               3m6s
+shop            postgres-0                                 2/2     Running   0               3m6s
+shop            postgres-proxy-7c6ddddf6-k28ks             1/1     Running   0               3m6s
+shop            pricing-api-54f8db78d5-w8vck               1/1     Running   0               3m6s
+shop            redis-primary-554c9b7697-kbrfr             1/1     Running   0               3m6s
+shop            redis-proxy-5cccfb86c5-qw796               1/1     Running   0               3m6s
+shop            settlement-worker-7d6ddc97b9-vxffn         1/1     Running   1 (54s ago)     3m6s
+strimzi         strimzi-cluster-operator-7d66f8fd4-dh7gg   1/1     Running   0               3m53s
+
+$ kubectl -n shop get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+NAME                     IMAGE
+events-entity-operator   quay.io/strimzi/operator:1.3.1
+events-kafka-exporter    quay.io/strimzi/kafka:1.3.1-kafka-4.3.2
+ledger-service           <account>.dkr.ecr.ap-south-1.amazonaws.com/watchstander/ledger-service:dev-425d43a97c36
+loadgen                  grafana/k6:2.4.0
+loadgen-spike            grafana/k6:2.4.0
+postgres-proxy           ghcr.io/shopify/toxiproxy:2.13.0
+pricing-api              <account>.dkr.ecr.ap-south-1.amazonaws.com/watchstander/pricing-api:dev-857a526b17f1
+redis-primary            redis:7.4-alpine
+redis-proxy              ghcr.io/shopify/toxiproxy:2.13.0
+settlement-worker        <account>.dkr.ecr.ap-south-1.amazonaws.com/watchstander/settlement-worker:dev-815a86b372a5
+
+$ kubectl get pvc -A
+NAMESPACE       NAME                 STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+observability   storage-loki-0       Bound    pvc-baecde5f-c212-4067-bb87-90dd9b6743f2   5Gi        RWO            gp3            <unset>                 6m7s
+shop            data-events-dual-0   Bound    pvc-0d5b9c3e-affc-45fd-90b7-c97516cb85e2   5Gi        RWO            gp3            <unset>                 2m59s
+shop            data-postgres-0      Bound    pvc-c6b4101b-7113-4993-ba8c-1dcd7fdfd5a0   2Gi        RWO            gp3            <unset>                 3m9s

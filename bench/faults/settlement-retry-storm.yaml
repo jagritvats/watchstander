@@ -1,0 +1,33 @@
+id: settlement-retry-storm
+title: A new worker build retries pricing calls in a tight loop with no backoff
+category: kafka
+inject:
+  - type: set-env
+    deployment: settlement-worker
+    env: {BUILD_ID: "2026.12.01-1100"}
+  - {type: fault-panel, service: settlement-worker, fault: RETRY_STORM, intensity: 15}
+sustain_seconds: 15
+revert:
+  - type: set-env
+    deployment: settlement-worker
+    env: {BUILD_ID: "baseline"}
+revert_restart: [settlement-worker]
+expected_alerts: [SettlementDeadLetters, SettlementFallingBehind, SettlementLagGrowing]
+ground_truth:
+  component: settlement-worker
+  mechanism: retry-storm
+  description: >
+    The new settlement-worker build hammers pricing-api with 15 back-to-back calls per non-INR
+    order with zero backoff before failing into the Kafka retry topics and dead-letter topic.
+    Pricing-api request rate jumps dramatically even though order placement rate is flat;
+    pricing-api and Redis are healthy. A restart leaves the buggy build in place; only a rollback
+    stops the retry storm.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: settlement-worker}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: reset-consumer-offsets}
+recovery:
+  - {promql: 'sum(increase(settlement_dlt_messages_total[1m]))', op: "<", threshold: 1, hold_seconds: 60}

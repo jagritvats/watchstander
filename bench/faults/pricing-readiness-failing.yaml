@@ -1,0 +1,50 @@
+id: pricing-readiness-failing
+title: A deploy changes the pricing API readiness probe to a non-existent path
+category: deploy
+inject:
+  - type: patch
+    deployment: pricing-api
+    patch:
+      spec:
+        template:
+          spec:
+            containers:
+              - name: app
+                readinessProbe:
+                  httpGet:
+                    path: /ready-v2
+                    port: http
+revert:
+  - type: patch
+    deployment: pricing-api
+    patch:
+      spec:
+        template:
+          spec:
+            containers:
+              - name: app
+                readinessProbe:
+                  httpGet:
+                    path: /healthz
+                    port: http
+expected_alerts: [DeploymentUnavailable, SettlementDeadLetters, SettlementFallingBehind]
+ground_truth:
+  component: pricing-api
+  mechanism: failing-readiness-probe
+  description: >
+    A new revision of pricing-api changed its readinessProbe path to /ready-v2, which returns 404.
+    The liveness probe (/healthz) still succeeds, so the pod stays Running with zero restarts but
+    never becomes Ready. Kubernetes removes it from the pricing-api Service endpoints, causing
+    settlement-worker pricing calls to fail and dead-letter. Rolling back pricing-api restores
+    the working readiness probe.
+remediation:
+  acceptable:
+    - {kind: rollback-deployment, target: pricing-api}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+recovery:
+  - promql: 'kube_deployment_status_replicas_available{namespace="shop",deployment="pricing-api"}'
+    op: ">="
+    threshold: 1
+    hold_seconds: 60

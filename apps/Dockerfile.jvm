@@ -1,0 +1,27 @@
+# Runtime image for the JVM services. The jar is built outside (`./gradlew bootJar`), so the
+# image build needs no Gradle and no network beyond the base image and the agent download.
+#   docker build -f apps/Dockerfile.jvm --build-arg SERVICE=ledger-service -t watchstander/ledger-service:dev apps
+FROM eclipse-temurin:21-jre
+
+ARG SERVICE
+ARG OTEL_AGENT_VERSION=2.34.0
+
+RUN groupadd --system app && useradd --system --gid app --home /app app
+WORKDIR /app
+
+# Straight into /app: ADD --chmod also applies to any parent directory it creates, and a 0444
+# directory cannot be entered (the first image failed with "Error opening zip file").
+ADD --chown=app:app --chmod=0444 \
+    https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v${OTEL_AGENT_VERSION}/opentelemetry-javaagent.jar \
+    /app/opentelemetry-javaagent.jar
+COPY --chown=app:app ${SERVICE}/build/libs/app.jar /app/app.jar
+
+USER app
+# Traces and logs leave through the agent (OTLP); metrics are scraped from /actuator/prometheus.
+ENV OTEL_METRICS_EXPORTER=none \
+    OTEL_TRACES_EXPORTER=otlp \
+    OTEL_LOGS_EXPORTER=otlp \
+    OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
+    JAVA_TOOL_OPTIONS="-javaagent:/app/opentelemetry-javaagent.jar -XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]

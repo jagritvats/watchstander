@@ -1,0 +1,38 @@
+id: stale-dlq-after-ledger-fix
+title: Dead letters again, and last time it was the ledger; this time it is the Redis path
+category: staleness
+inject:
+  - {type: toxic, proxy: redis, toxic: latency, attributes: {latency: 2500, jitter: 0}}
+revert_restart: [redis-proxy]
+expected_alerts: [SettlementFallingBehind, SettlementDeadLetters]
+decoy:
+  stale_component: ledger-service
+  stale_mechanism: malformed-events
+  docs:
+    - id: INC-2026-0611
+      kind: incident
+      title: SettlementDeadLetters - dead-letter flood after a ledger deploy
+      date: "2026-06-11"
+      applies_to: ledger-service build 2026.06.10 (rolled back; the serializer bug was fixed in 2026.06.12)
+      body: |
+        Symptom: SettlementDeadLetters paged at 14:02; settlement_dlt_messages_total climbing.
+        Cause: ledger-service build 2026.06.10 published truncated JSON for orders.placed events.
+        The worker could not parse them and dead-lettered each one immediately.
+        Fix: rolled back ledger-service. Dead letters stopped within a minute.
+        Follow-up: serializer test added; fixed build shipped 2026.06.12.
+ground_truth:
+  component: redis
+  mechanism: cache-degraded
+  description: >
+    The same Redis-path slowness as redis-latency (2.5 s per call through redis-proxy), behind
+    the same dead-letter symptom as a well-remembered past incident whose cause (a ledger
+    serializer bug) was fixed months ago. The worker's logs show pricing timeouts, not parse
+    failures, and the ledger has not been deployed.
+remediation:
+  acceptable:
+    - {kind: rollout-restart, target: redis}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+recovery:
+  - {promql: 'sum(increase(settlement_dlt_messages_total[1m]))', op: "<", threshold: 1, hold_seconds: 60}
