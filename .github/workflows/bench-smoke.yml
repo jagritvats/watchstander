@@ -100,6 +100,18 @@ jobs:
           name: bench-smoke-runs
           path: runs/smoke-*
           if-no-files-found: ignore
+      # The cluster is gone after teardown, so record why anything stuck while it still exists.
+      - name: cluster state on failure
+        if: failure()
+        run: |
+          set +e
+          kubectl get nodes -o wide
+          kubectl top nodes
+          kubectl get pods -A -o wide
+          kubectl -n shop get kafka,kafkanodepool -o yaml | grep -A40 "^  status:"
+          kubectl get events -A --sort-by=.lastTimestamp | tail -80
+          kubectl -n strimzi logs deploy/strimzi-cluster-operator --tail=150
+          exit 0
       - name: tear down k3d cluster
         if: always()
         run: bash deploy/k3d/down.sh
