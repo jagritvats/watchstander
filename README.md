@@ -24,8 +24,23 @@ system running in Kubernetes. It scores what other AI-SRE benchmarks leave out:
 <!-- results:start -->
 ## Results
 
-Calibration and the first model comparison are being run now. The table, the cost-vs-score
-plot and the failure breakdown land in [`docs/results/`](docs/results/) and here.
+**Calibration on k3d (2026-12-02).** A scripted agent that knows every answer has to score
+1.00, or the bench itself is wrong. Across 12 faults it scored 0.99: 1.00 on eleven, 0.88 on one,
+and that miss was a bench bug, since fixed ([found-live #10](docs/evidence/found-live.md)).
+Every fault paged on a symptom alert within 20 s to 3.5 min of injection.
+
+| category | faults | oracle |
+|---|---|---|
+| kafka | poison message / DLQ, retry storm, slow consumer | 1.00 |
+| jvm | Hikari pool exhaustion, virtual-thread pinning, memory leak | 1.00 |
+| dependency | Redis latency, Postgres latency | 1.00 |
+| deploy | bad config, bad secret rotation, failing readiness probe | 0.96 |
+| control | traffic spike, nothing broken | 1.00 |
+
+**CI smoke, every push.** The whole stack comes up on k3d in a GitHub runner; the oracle scores
+1.00 on two faults and a do-nothing agent 0.50 and 0.25.
+
+Per-fault numbers, raw records and the scoring explained: [`docs/results/`](docs/results/).
 <!-- results:end -->
 
 ## How it works
@@ -172,8 +187,8 @@ see its README for cost and teardown.
 ## Engineering notes
 
 - **CI spends nothing.** Lint, unit tests and infra checks on every push; `bench-smoke` brings up
-  k3d in GitHub Actions and runs the oracle and the null agent on two faults. A replayed model
-  run joins it once a recording (`runs/turns.sqlite`) is committed; replay never calls a model.
+  k3d in GitHub Actions and runs the oracle and the null agent on two faults. A model agent in
+  CI only ever replays recorded responses, so CI never calls a model.
 - **Money is integers.** Costs are integer micro-dollars end to end, rounded up, never floats.
 - **Invariants are tested, not hoped for.** The fault panel is tested to leave no metrics or log
   lines (and the collector drops its spans); the catalog is checked to reference only real alert rules, switches and

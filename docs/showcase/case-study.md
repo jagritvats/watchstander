@@ -44,7 +44,11 @@ Argo CD app-of-apps, Terraform for AWS (VPC, EKS, ECR), and GitHub Actions runni
 
 ## Results
 
-*Pending the first full model comparison; this section is filled from `docs/results/`.*
+Calibration on k3d: a scripted agent that knows every answer scored 0.99 across 12 faults, 1.00
+on eleven. The one miss was a bench bug (a pod from the previous fault's clean-up exiting
+mid-run), found by this run and fixed. Every fault paged on a symptom alert within 20 s to
+3.5 min. In CI, on every push, the same agent scores 1.00 and a do-nothing agent 0.50 and 0.25.
+Details: [`docs/results/`](../results/README.md).
 
 ## Decisions worth explaining
 
