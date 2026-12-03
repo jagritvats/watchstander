@@ -41,7 +41,9 @@ concurrency:
 jobs:
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Bring-up ~13 min, then ~10 min until the start-up restarts age out of PodRestarting,
+    # then two faults per agent. A green run took 36-46 minutes.
+    timeout-minutes: 75
     env:
       FAULTS: ${{ inputs.faults || 'control-traffic-spike,redis-latency' }}
       MODE: ${{ inputs.mode || 'read-only' }}

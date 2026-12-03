@@ -34,7 +34,7 @@ signal the agent can read, so it has to diagnose from symptoms, like a person wo
 - After acting it verifies recovery against the alerting system and rolls its own change back if
   recovery did not happen.
 - A hard budget caps dollars, tokens, tool calls and time per incident.
-- Model turns are recorded and replayed, so the whole benchmark runs in CI for $0.
+- Model turns are recorded and replayed, so a recorded run reruns for $0 with no model calls; CI runs the oracle and null agents on a real cluster.
 - The same tools are exposed over MCP, so Claude Code (and HolmesGPT) are benchmarked on the same
   footing.
 

@@ -74,8 +74,8 @@ hand-built root-cause workflows. The engineering goes into what surrounds the mo
   undoes its own change if it did not.
 - **Hard budget.** A reserve-then-reconcile budget caps dollars (integer micro-dollars, never
   floats), tokens, tool calls and wall-clock time.
-- **Record and replay.** Model turns are cached by request hash, so CI replays a full benchmark
-  run for $0.
+- **Record and replay.** Model turns are cached by request hash, so a recorded benchmark run
+  replays for $0 with no model calls.
 - **Same tools over MCP.** The read-only toolset is also an MCP server, which is how Claude Code
   is benchmarked on equal terms.
 - **Least privilege in the cluster.** As a service it takes Alertmanager webhooks and serves an
@@ -172,7 +172,8 @@ see its README for cost and teardown.
 ## Engineering notes
 
 - **CI spends nothing.** Lint, unit tests and infra checks on every push; `bench-smoke` brings up
-  k3d in GitHub Actions and runs the oracle, the null agent and a replayed model run.
+  k3d in GitHub Actions and runs the oracle and the null agent on two faults. A replayed model
+  run joins it once a recording (`runs/turns.sqlite`) is committed; replay never calls a model.
 - **Money is integers.** Costs are integer micro-dollars end to end, rounded up, never floats.
 - **Invariants are tested, not hoped for.** The fault panel is tested to leave no metrics or log
   lines (and the collector drops its spans); the catalog is checked to reference only real alert rules, switches and
@@ -191,10 +192,10 @@ see its README for cost and teardown.
 
 ## Tech
 
-Java 21 · Spring Boot 4 · Kafka (Strimzi) · PostgreSQL · Redis · Python 3.12 · FastAPI ·
-Kubernetes · Helm · Argo CD · Terraform · AWS (EKS, VPC, ECR) · OpenTelemetry · Prometheus ·
-Alertmanager · Loki · Tempo · Grafana · k6 · toxiproxy · Testcontainers · GitHub Actions ·
-Anthropic SDK · MCP
+Java 21 Ã‚Â· Spring Boot 4 Ã‚Â· Kafka (Strimzi) Ã‚Â· PostgreSQL Ã‚Â· Redis Ã‚Â· Python 3.12 Ã‚Â· FastAPI Ã‚Â·
+Kubernetes Ã‚Â· Helm Ã‚Â· Argo CD Ã‚Â· Terraform Ã‚Â· AWS (EKS, VPC, ECR) Ã‚Â· OpenTelemetry Ã‚Â· Prometheus Ã‚Â·
+Alertmanager Ã‚Â· Loki Ã‚Â· Tempo Ã‚Â· Grafana Ã‚Â· k6 Ã‚Â· toxiproxy Ã‚Â· Testcontainers Ã‚Â· GitHub Actions Ã‚Â·
+Anthropic SDK Ã‚Â· MCP
 
 ## License
 
