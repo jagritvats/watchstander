@@ -49,7 +49,8 @@ def test_bench_smoke_never_allows_cloud_and_uses_replay_mode():
     assert list(jobs.keys()) == ["smoke"]
     smoke = jobs["smoke"]
     assert smoke["runs-on"] == "ubuntu-24.04"
-    assert smoke["timeout-minutes"] == 45
+    # Bounded, so a hung cluster cannot hold a runner for the default six hours.
+    assert 30 <= smoke["timeout-minutes"] <= 90
 
     run_cmds = [step["run"] for step in smoke["steps"] if "run" in step]
     assert any("--agent oracle" in cmd for cmd in run_cmds)

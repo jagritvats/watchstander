@@ -1,9 +1,12 @@
 spring:
   application:
     name: settlement-worker
+  # Platform threads. With virtual threads on Java 21, shutdown deadlocked: closing the Kafka
+  # producer waited for a lock in the Kafka client held by a listener's virtual thread
+  # (seen in a CI thread dump). Listener containers use a fixed set of threads anyway.
   threads:
     virtual:
-      enabled: true
+      enabled: false
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/watchstander}
     username: ${DB_USER:watchstander}
