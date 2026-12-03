@@ -21,6 +21,7 @@ Every item below passed the offline test suite (480+ tests) and failed on the fi
 | 14 | CI only: checkov flagged the AZ lookup and module pins | The subnets followed "the first two available zones", which can change; modules used `~>` ranges | Named zones; exact module versions; the git-hash rule skipped with its reason (`1b47e2f`) |
 | 15 | CI only: the settlement integration tests sometimes hung after passing, until the job was killed | A thread dump showed a shutdown deadlock: closing the Kafka producer waited for a Kafka client lock held by a listener's virtual thread (Java 21 pins virtual threads inside `synchronized`). A real pod could stall on shutdown the same way | The worker runs on platform threads; containers outlive the Spring context; the JVM job has test timeouts and dumps threads if it runs long |
 | 16 | CI only: the k3d smoke test timed out waiting for Kafka | The runner's disk filled up; kubelet reported ephemeral-storage pressure and evicted every pod | Unused runner toolchains removed before the build; free space logged |
+| 17 | CI only: every app pod in `ImagePullBackOff` | `k3d image import` lost its tarball in its helper node but still printed "Successfully imported" | Direct import into the node, checked with `crictl`, retried |
 
 Numbers behind item 6, from Prometheus during a three-minute 500/s burst:
 

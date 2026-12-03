@@ -17,6 +17,24 @@ STRIMZI_VERSION=1.3.1
 
 log() { printf '\n==> %s\n' "$*"; }
 
+# k3d's default import goes through a helper node and can lose its tarball while still printing
+# "Successfully imported" (seen in CI: every app pod then sat in ImagePullBackOff). Import
+# straight into the node, then check containerd really has each image, and retry.
+import_images() {
+  local node="k3d-$CLUSTER-server-0" attempt img missing=()
+  for attempt in 1 2 3; do
+    k3d image import -c "$CLUSTER" --mode direct "$@"
+    missing=()
+    for img in "$@"; do
+      docker exec "$node" crictl inspecti "docker.io/$img" >/dev/null 2>&1 || missing+=("$img")
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+    log "not in the cluster after import attempt $attempt: ${missing[*]}"
+  done
+  echo "images did not reach the cluster: ${missing[*]}" >&2
+  return 1
+}
+
 for tool in k3d kubectl helm docker; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
@@ -44,7 +62,7 @@ kubectl config use-context "k3d-$CLUSTER" >/dev/null
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   log "importing images into the cluster"
-  k3d image import -c "$CLUSTER" \
+  import_images \
     watchstander/ledger-service:dev watchstander/settlement-worker:dev watchstander/pricing-api:dev
 fi
 
@@ -103,7 +121,7 @@ kubectl -n shop rollout status deploy/pricing-api --timeout=5m
 if [[ "${WITH_AGENT:-0}" == "1" ]]; then
   log "watchstander agent"
   docker build -q -f "$ROOT/agent/Dockerfile" -t watchstander/agent:dev "$ROOT"
-  k3d image import -c "$CLUSTER" watchstander/agent:dev
+  import_images watchstander/agent:dev
   # shellcheck disable=SC2086 # AGENT_ARGS is a list of --set flags
   helm upgrade --install watchstander "$ROOT/deploy/helm/watchstander" -n watchstander \
     --create-namespace ${AGENT_ARGS:-} --wait=false
