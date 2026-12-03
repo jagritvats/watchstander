@@ -50,6 +50,15 @@ prometheus:
     nodePort: 30900
   prometheusSpec:
     retention: 2d
+    retentionSize: 3GB
+    # On a volume, so incident history survives a Docker or cluster restart (it was lost once).
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: 4Gi
     scrapeInterval: 15s
     evaluationInterval: 15s
     serviceMonitorSelectorNilUsesHelmValues: false

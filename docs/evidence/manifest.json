@@ -1,0 +1,89 @@
+{
+  "captured_utc": "2026-12-03T14:25:54Z",
+  "incidents": [
+    {
+      "alert": "OrderApiErrors",
+      "start": 1796307133.981,
+      "end": 1796307223.981,
+      "start_utc": "2026-12-03T14:12:13Z",
+      "end_utc": "2026-12-03T14:13:43Z"
+    },
+    {
+      "alert": "OrderApiSlow",
+      "start": 1796307193.981,
+      "end": 1796307223.981,
+      "start_utc": "2026-12-03T14:13:13Z",
+      "end_utc": "2026-12-03T14:13:43Z"
+    },
+    {
+      "alert": "SettlementDeadLetters",
+      "start": 1796307268.981,
+      "end": 1796307553.981,
+      "start_utc": "2026-12-03T14:14:28Z",
+      "end_utc": "2026-12-03T14:19:13Z"
+    },
+    {
+      "alert": "SettlementDeadLetters",
+      "start": 1796307598.981,
+      "end": 1796307883.981,
+      "start_utc": "2026-12-03T14:19:58Z",
+      "end_utc": "2026-12-03T14:24:43Z"
+    }
+  ],
+  "shots": [
+    {
+      "file": "grafana-OrderApiErrors.png",
+      "what": "Shop overview around OrderApiErrors",
+      "url": "http://127.0.0.1:30300/d/shop-overview/shop-overview?orgId=1&kiosk&theme=dark&from=1796306653981&to=1796307703981",
+      "window_utc": [
+        "2026-12-03T14:12:13Z",
+        "2026-12-03T14:13:43Z"
+      ],
+      "captured_utc": "2026-12-03T14:25:45Z"
+    },
+    {
+      "file": "grafana-OrderApiSlow.png",
+      "what": "Shop overview around OrderApiSlow",
+      "url": "http://127.0.0.1:30300/d/shop-overview/shop-overview?orgId=1&kiosk&theme=dark&from=1796306713981&to=1796307703981",
+      "window_utc": [
+        "2026-12-03T14:13:13Z",
+        "2026-12-03T14:13:43Z"
+      ],
+      "captured_utc": "2026-12-03T14:25:47Z"
+    },
+    {
+      "file": "grafana-SettlementDeadLetters.png",
+      "what": "Shop overview around SettlementDeadLetters",
+      "url": "http://127.0.0.1:30300/d/shop-overview/shop-overview?orgId=1&kiosk&theme=dark&from=1796306788981&to=1796308033981",
+      "window_utc": [
+        "2026-12-03T14:14:28Z",
+        "2026-12-03T14:19:13Z"
+      ],
+      "captured_utc": "2026-12-03T14:25:49Z"
+    },
+    {
+      "file": "grafana-whole-run.png",
+      "what": "Shop overview across every incident in the window",
+      "url": "http://127.0.0.1:30300/d/shop-overview/shop-overview?orgId=1&kiosk&theme=dark&from=1796306653981&to=1796308363981",
+      "window_utc": [
+        "2026-12-03T14:12:13Z",
+        "2026-12-03T14:24:43Z"
+      ],
+      "captured_utc": "2026-12-03T14:25:51Z"
+    },
+    {
+      "file": "trace-ledger-kafka-settlement-pricing.png",
+      "what": "One order as one trace across ledger, Kafka, settlement and pricing (493fe64a6c41decce57ac5e909e35)",
+      "url": "http://127.0.0.1:30300/explore?orgId=1&kiosk&theme=dark&schemaVersion=1&panes=%7B%22t%22%3A%20%7B%22datasource%22%3A%20%22tempo%22%2C%20%22queries%22%3A%20%5B%7B%22refId%22%3A%20%22A%22%2C%20%22queryType%22%3A%20%22traceql%22%2C%20%22query%22%3A%20%22493fe64a6c41decce57ac5e909e35%22%7D%5D%2C%20%22range%22%3A%20%7B%22from%22%3A%20%22now-1h%22%2C%20%22to%22%3A%20%22now%22%7D%7D%7D",
+      "window_utc": null,
+      "captured_utc": "2026-12-03T14:25:53Z"
+    },
+    {
+      "file": "alertmanager.png",
+      "what": "Alertmanager at capture time",
+      "url": "http://127.0.0.1:30930/#/alerts",
+      "window_utc": null,
+      "captured_utc": "2026-12-03T14:25:54Z"
+    }
+  ]
+}

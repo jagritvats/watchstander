@@ -1,7 +1,7 @@
 # Problems found only by running it
 
 Every item below passed the offline test suite (480+ tests) and failed on the first live runs
-(k3d, then EKS, then the first GitHub Actions run), on 2026-12-02. Each one is listed as what was seen, why, and the fix.
+(k3d, then EKS, then the first GitHub Actions run), on 2026-12-02 and 03. Each one is listed as what was seen, why, and the fix.
 
 | # | What was seen | Cause | Fix |
 |---|---|---|---|
@@ -22,6 +22,8 @@ Every item below passed the offline test suite (480+ tests) and failed on the fi
 | 15 | CI only: the settlement integration tests sometimes hung after passing, until the job was killed | A thread dump showed a shutdown deadlock: closing the Kafka producer waited for a Kafka client lock held by a listener's virtual thread (Java 21 pins virtual threads inside `synchronized`). A real pod could stall on shutdown the same way | The worker runs on platform threads; containers outlive the Spring context; the JVM job has test timeouts and dumps threads if it runs long |
 | 16 | CI only: the k3d smoke test timed out waiting for Kafka | The runner's disk filled up; kubelet reported ephemeral-storage pressure and evicted every pod | Unused runner toolchains removed before the build; free space logged |
 | 17 | CI only: every app pod in `ImagePullBackOff` | `k3d image import` lost its tarball in its helper node but still printed "Successfully imported" | Direct import into the node, checked with `crictl`, retried |
+| 18 | After a Docker restart, a day of incident history was gone, and with it the chance to screenshot those incidents | Prometheus and Tempo kept their data on the pod's scratch disk (`emptyDir`) | Both keep their data on volumes (`kube-prometheus-stack.yaml`, `tempo.yaml`) |
+| 19 | Tempo crash-looped on k3d after that restart | Every service starting at once sent the same trace burst that OOM-killed it on EKS (item 11), at its 512Mi limit | 1Gi limit locally as well |
 
 Numbers behind item 6, from Prometheus during a three-minute 500/s burst:
 

@@ -7,9 +7,13 @@ tempo:
           endpoint: 0.0.0.0:4317
         http:
           endpoint: 0.0.0.0:4318
+  # Idles near 60Mi, but every service starting at once (a cluster or Docker restart) sends a
+  # trace burst that OOM-killed it at 512Mi, here and on EKS.
   resources:
     requests: {cpu: 50m, memory: 128Mi}
-    limits: {memory: 512Mi}
+    limits: {memory: 1Gi}
 
+# On a volume, so traces survive a restart like the metrics do.
 persistence:
-  enabled: false
+  enabled: true
+  size: 2Gi

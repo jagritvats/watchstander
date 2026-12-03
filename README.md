@@ -21,6 +21,28 @@ system running in Kubernetes. It scores what other AI-SRE benchmarks leave out:
 | **Cost** | dollars, tokens and minutes per incident, plotted against score (Pareto) |
 | **Staleness** | whether the agent takes the bait when an old runbook or past incident looks right but no longer applies |
 
+## See it run
+
+Three faults injected into the running system on 2026-12-03, one after another: a database
+connection pool running dry, a poison message on Kafka, and a slow Redis. Each paged within
+20 to 80 s; the oracle (a scripted agent that knows the answer) applied the fix, and the bench
+confirmed recovery from Prometheus.
+
+![Grafana: the shop dashboard across three injected incidents](docs/evidence/img/grafana-whole-run.png)
+
+What the on-call engineer (or the agent) reads during the first one: the ledger's connection
+pool is full and 67 requests are queued for it.
+
+![Loki: HikariPool-1 - Connection is not available, request timed out after 3000ms (total=10, active=10, idle=0, waiting=67)](docs/evidence/img/logs-ledger-pool-exhausted.png)
+
+One order, traced from the HTTP request through Postgres and Kafka to the settlement worker,
+the pricing service and Redis:
+
+![Tempo: one trace across ledger-service, settlement-worker and pricing-api, 18 spans](docs/evidence/img/trace-ledger-kafka-settlement-pricing.png)
+
+More screenshots (Alertmanager during each page, each incident on its own, the replay site, the
+same stack on EKS) and the run's own log: [`docs/evidence/`](docs/evidence/).
+
 <!-- results:start -->
 ## Results
 
