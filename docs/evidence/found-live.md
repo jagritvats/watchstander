@@ -20,6 +20,7 @@ Every item below passed the offline test suite (480+ tests) and failed on the fi
 | 13 | CI only: four CLI tests failed | Under `GITHUB_ACTIONS` Typer forces colour, so error text arrived split by escape codes | A root `conftest.py` turns forced colour off for tests (`1b47e2f`) |
 | 14 | CI only: checkov flagged the AZ lookup and module pins | The subnets followed "the first two available zones", which can change; modules used `~>` ranges | Named zones; exact module versions; the git-hash rule skipped with its reason (`1b47e2f`) |
 | 15 | CI only: the settlement integration tests timed out, then the job hung for an hour | On a cold runner the tests sent before the consumers had partitions; JUnit then stopped the containers before Spring closed its context, and Kafka and pool threads retried forever | Containers outlive the context, the test waits for partition assignment, the job has a 20-minute timeout |
+| 16 | CI only: the k3d smoke test timed out waiting for Kafka | The runner's disk filled up; kubelet reported ephemeral-storage pressure and evicted every pod | Unused runner toolchains removed before the build; free space logged |
 
 Numbers behind item 6, from Prometheus during a three-minute 500/s burst:
 

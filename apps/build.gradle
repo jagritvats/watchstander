@@ -35,6 +35,14 @@ subprojects {
 
 	tasks.named('test') {
 		useJUnitPlatform()
+		// A stuck test fails with its stack trace instead of stalling CI until the job is killed.
+		systemProperty 'junit.jupiter.execution.timeout.default', '4 m'
+		systemProperty 'junit.jupiter.execution.timeout.thread.mode.default', 'SEPARATE_THREAD'
+		timeout = java.time.Duration.ofMinutes(12)
+		testLogging {
+			events 'started', 'passed', 'failed', 'skipped'
+			exceptionFormat 'full'
+		}
 	}
 
 	// Spring binds @PathVariable/@RequestParam by parameter name. The Boot plugin adds -parameters

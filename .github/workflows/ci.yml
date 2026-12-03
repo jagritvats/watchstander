@@ -38,5 +38,14 @@ jobs:
           java-version: "21"
           cache: gradle
       # Unit and Testcontainers integration tests (Docker is available on the runner).
-      - run: ./gradlew build --no-daemon
+      # If the build is still running after 9 minutes, print every JVM's threads first, so a
+      # hang shows where it is stuck.
+      - run: |
+          set +e
+          ( sleep 540; for p in $(jps -q); do echo "== threads of JVM $p"; jstack "$p"; done ) &
+          watchdog=$!
+          ./gradlew build --no-daemon
+          status=$?
+          kill "$watchdog" 2>/dev/null
+          exit "$status"
         working-directory: apps
