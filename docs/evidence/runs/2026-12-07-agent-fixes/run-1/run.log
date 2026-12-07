@@ -1,0 +1,55 @@
+22:23:44 ==== scenario D
+22:23:49 D this-branch: patch deployments/ledger-service=yes, patch deployments/settlement-worker=yes, patch deployments/pricing-api=yes, patch deployments/redis-proxy=yes, patch deployments/postgres-proxy=yes, patch deployments/loadgen=yes, patch deployments/loadgen-spike=yes, patch statefulsets/postgres=no, delete deployments/ledger-service=no, get secrets=no, patch deployments/events-entity-operator=no, get pods/log=yes
+22:24:07 scenario D failed: Command '['helm', 'template', 'watchstander', 'C:\\Users\\jagri\\AppData\\Local\\Temp\\tmpsqvwocfi\\watchstander', '-n', 'watchstander-rbac-check', '--show-only', 'templates/rbac.yaml']' returned non-zero exit status 1.
+22:24:07 ==== scenario C
+22:24:10 C: {'revision': '5', 'restartedAt': '2026-12-07T22:24:07+05:30'} -> {'revision': '6', 'restartedAt': ''} -> {'revision': '7', 'restartedAt': '2026-12-07T22:24:07+05:30'}; restored=True
+22:24:11 C: refused after someone else's rollout: True (loadgen-spike is at revision 9, not 8: it was rolled out again after the agent acted, so the agent leaves it alone)
+22:24:11 ==== scenario A
+22:24:11 waiting for quiet; firing: ['PodRestarting']
+22:24:31 waiting for quiet; firing: ['PodRestarting']
+22:24:51 waiting for quiet; firing: ['PodRestarting']
+22:25:11 waiting for quiet; firing: ['PodRestarting']
+22:25:31 waiting for quiet; firing: ['PodRestarting']
+22:25:51 waiting for quiet; firing: ['PodRestarting']
+22:26:12 waiting for quiet; firing: ['PodRestarting']
+22:26:32 waiting for quiet; firing: ['PodRestarting']
+22:26:52 waiting for quiet; firing: ['PodRestarting']
+22:27:12 waiting for quiet; firing: ['PodRestarting']
+22:27:32 waiting for quiet; firing: ['PodRestarting']
+22:27:52 waiting for quiet; firing: ['PodRestarting']
+22:28:12 waiting for quiet; firing: ['PodRestarting']
+22:28:32 waiting for quiet; firing: ['PodRestarting']
+22:28:52 waiting for quiet; firing: ['PodRestarting']
+22:29:12 waiting for quiet; firing: ['PodRestarting']
+22:29:32 waiting for quiet; firing: ['PodRestarting']
+22:29:52 waiting for quiet; firing: ['PodRestarting']
+22:30:12 waiting for quiet; firing: ['PodRestarting']
+22:30:32 waiting for quiet; firing: ['PodRestarting']
+22:30:52 waiting for quiet; firing: ['PodRestarting']
+22:31:12 waiting for quiet; firing: ['PodRestarting']
+22:31:32 waiting for quiet; firing: ['PodRestarting']
+22:31:52 waiting for quiet; firing: ['PodRestarting']
+22:32:12 waiting for quiet; firing: ['PodRestarting']
+22:32:32 quiet: no page firing
+22:32:32 injecting postgres-latency
+22:34:02 paged: OrderApiErrors (firing: ['OrderApiErrors'])
+22:34:03 webhook answered {'opened': ['inc-1']}
+22:34:04 approval: 401, 401, 200 {'id': 'inc-1-a1', 'approved': True, 'approved_by': 'live-check'}
+22:34:59 reverting: reset faults, restart postgres-proxy
+22:35:02 A-right-fix: status=closed executed=True recovered=False rolled_back=False approved_by=live-check
+22:35:02 A-right-fix: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'action.rollback_skipped', 'tool.called', 'model.turn', 'incident.closed']
+22:35:02 ==== scenario B
+22:35:02 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:35:22 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:35:42 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:36:02 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:36:22 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:36:42 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:37:02 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow']
+22:37:22 quiet: no page firing
+22:37:22 injecting postgres-latency
+22:39:02 paged: OrderApiErrors (firing: ['OrderApiErrors'])
+22:39:02 webhook answered {'opened': ['inc-1']}
+22:39:33 reverting: reset faults, restart postgres-proxy
+22:39:34 B-wrong-fix: status=closed executed=True recovered=False rolled_back=False approved_by=None
+22:39:34 B-wrong-fix: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'action.rollback_skipped', 'tool.called', 'model.turn', 'incident.closed']
