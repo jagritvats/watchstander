@@ -1,10 +1,13 @@
 """`watchstander serve` as deployed: recovery is wired, approvals need a token, and the chart's
 RBAC lets the agent change exactly what the policy lets it change."""
 
+import shutil
+import subprocess
 import textwrap
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 from typer.testing import CliRunner
 from watchstander import policy
@@ -155,3 +158,42 @@ def test_config_check_names_the_bad_setting(tmp_path):
     f.write_text("kinds:\n  purge-topic: {enabled: true}\n", encoding="utf-8")
     out = CliRunner().invoke(app, ["config", "check", "--config", str(f)])
     assert out.exit_code != 0 and "tier-3 kinds cannot be enabled" in out.output
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm not on PATH")
+def test_chart_rbac_omits_read_only_and_empty_targets(tmp_path):
+    def role_rules(values_yaml: str | None = None) -> list[dict]:
+        cmd = ["helm", "template", "ws", str(CHART), "--show-only", "templates/rbac.yaml"]
+        if values_yaml is not None:
+            vf = tmp_path / "values.yaml"
+            vf.write_text(values_yaml, encoding="utf-8")
+            cmd += ["-f", str(vf)]
+        rendered = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        docs = [d for d in yaml.safe_load_all(rendered) if d and d.get("kind") == "Role"]
+        assert len(docs) == 1
+        return docs[0]["rules"]
+
+    def write_rules(rules: list[dict]) -> list[dict]:
+        return [r for r in rules if any(v in ("patch", "update") for v in r.get("verbs", []))]
+
+    default_writes = write_rules(role_rules())
+    assert len(default_writes) == 1
+    assert set(default_writes[0]["resourceNames"]) == set(policy.TARGETS)
+
+    # A per-target read-only mode excludes that target from RBAC write verbs.
+    mixed = write_rules(
+        role_rules(
+            "scope:\n  targets:\n    - name: ledger-service\n      mode: read-only\n"
+            "    - name: pricing-api\n"
+        )
+    )
+    assert len(mixed) == 1 and mixed[0]["resourceNames"] == ["pricing-api"]
+
+    # Empty targets or all-read-only targets must not emit an empty resourceNames (which would
+    # grant cluster-wide namespace write access).
+    assert write_rules(role_rules("scope:\n  targets: []\n")) == []
+    assert (
+        write_rules(role_rules("scope:\n  targets:\n    - name: api\n      mode: read-only\n"))
+        == []
+    )
+    assert write_rules(role_rules("scope:\n  mode: read-only\n")) == []
