@@ -1,7 +1,8 @@
 # Problems found only by running it
 
-Every item below passed the offline test suite (480+ tests) and failed on the first live runs
-(k3d, then EKS, then the first GitHub Actions run), on 2026-12-02 and 03. Each one is listed as what was seen, why, and the fix.
+Every item below passed the offline test suite and failed on a live run: items 1-19 on the first
+live runs (k3d, then EKS, then the first GitHub Actions run) on 2026-12-02 and 03, item 20 on the
+live check of the agent fixes on 2026-12-07. Each one is listed as what was seen, why, and the fix.
 
 | # | What was seen | Cause | Fix |
 |---|---|---|---|
@@ -24,6 +25,7 @@ Every item below passed the offline test suite (480+ tests) and failed on the fi
 | 17 | CI only: every app pod in `ImagePullBackOff` | `k3d image import` lost its tarball in its helper node but still printed "Successfully imported" | Direct import into the node, checked with `crictl`, retried |
 | 18 | After a Docker restart, a day of incident history was gone, and with it the chance to screenshot those incidents | Prometheus and Tempo kept their data on the pod's scratch disk (`emptyDir`) | Both keep their data on volumes (`kube-prometheus-stack.yaml`, `tempo.yaml`) |
 | 19 | Tempo crash-looped on k3d after that restart | Every service starting at once sent the same trace burst that OOM-killed it on EKS (item 11), at its 512Mi limit | 1Gi limit locally as well |
+| 20 | 2026-12-07, live check of the agent fixes: the right fix for postgres-latency (restart postgres-proxy) was declared a failed recovery 50 s after it ran | The page was `OrderApiErrors`; `OrderApiSlow`, a second symptom of the same fault, was still pending. The recovery check knew only the pages already *firing*, so when `OrderApiSlow` fired it was taken for a new page caused by the fix | Pages pending at incident open count as known; a regression test replays the sequence. On the fixed code, the same incident's recovery was verified ([`runs/2026-12-07-agent-fixes/`](runs/2026-12-07-agent-fixes/)) (`0d36daa`) |
 
 Numbers behind item 6, from Prometheus during a three-minute 500/s burst:
 
