@@ -20,9 +20,11 @@ Kind = Literal[
     "action.proposed",
     "action.decided",
     "action.executed",
+    "action.failed",
     "recovery.checked",
     "action.rolled_back",
     "action.rollback_failed",
+    "action.rollback_skipped",
     "budget.exhausted",
     "incident.closed",
 ]

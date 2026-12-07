@@ -107,8 +107,10 @@ hand-built root-cause workflows. The engineering goes into what surrounds the mo
   blast-radius tiers: read-only, scoped and reversible (restart, rollback), wide (scale, config;
   needs a human), irreversible (purge or delete topics; forbidden). It is table-tested and
   mutation-tested: each one-token bug planted in it (a flipped tier, a dropped check) fails a test.
-- **Verify, then roll back.** After acting, the agent checks the alert actually cleared and
-  undoes its own change if it did not.
+- **Verify, then roll back.** After acting, the agent checks the alert actually cleared (and
+  that no new page started) and undoes its own change if it did not: back to the exact revision
+  it recorded, never past someone else's rollout. A restart changes no spec, so a failed restart
+  is escalated rather than "undone".
 - **Hard budget.** A reserve-then-reconcile budget caps dollars (integer micro-dollars, never
   floats), tokens, tool calls and wall-clock time.
 - **Record and replay.** Model turns are cached by request hash, so a recorded benchmark run
@@ -116,7 +118,9 @@ hand-built root-cause workflows. The engineering goes into what surrounds the mo
 - **Same tools over MCP.** The read-only toolset is also an MCP server, which is how Claude Code
   is benchmarked on equal terms.
 - **Least privilege in the cluster.** As a service it takes Alertmanager webhooks and serves an
-  approval page; its RBAC can read and can patch only the deployments the policy lists.
+  approval page; its RBAC can read and can patch only the deployments the policy lists (a test
+  keeps the two lists equal). Answering an approval needs a bearer token, and who answered is
+  recorded.
 
 Models: Claude through the Anthropic SDK (default), Gemini, OpenCode Go, and any
 OpenAI-compatible endpoint. Paid and subscription providers are off unless explicitly allowed.
@@ -175,7 +179,10 @@ just down
 
 Grafana is at http://127.0.0.1:30300 (the *Shop overview* dashboard). The agent as a service
 (Alertmanager webhook plus approval page) is `uv run watchstander serve`, or in the cluster with
-`WITH_AGENT=1 just up`; the read-only tools over MCP are `uv run watchstander mcp`.
+`WITH_AGENT=1 just up`; the read-only tools over MCP are `uv run watchstander mcp`. In a mode
+that acts, `serve` wants an approval token in `WATCHSTANDER_APPROVAL_TOKEN` (the chart generates
+one: `kubectl -n watchstander get secret watchstander-approvals -o jsonpath='{.data.token}' |
+base64 -d`); `--allow-anonymous-approvals` is for local experiments only.
 
 **Subscription-billed runs.** Both need `--allow-cloud`, because they use up real plan quota.
 

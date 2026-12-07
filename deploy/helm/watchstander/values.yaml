@@ -19,14 +19,25 @@ model:
 # read-only | approve-all | auto-tier1 (see agent/watchstander/policy.py)
 mode: approve-all
 maxUsdPerIncident: "1.00"
+# Seconds the page has to clear after an action before the agent rolls its change back.
+recoveryTimeoutSeconds: 120
 
-# The deployments the agent may restart, roll back or scale. Mirrors policy.TARGETS: RBAC is a
-# second lock behind the policy, so a policy bug still cannot touch anything else.
+approvals:
+  # Answering an approval needs this bearer token. Empty: the chart creates a Secret
+  # "<release>-approvals" with a random token and keeps it across upgrades. Read it with
+  #   kubectl -n <ns> get secret <release>-approvals -o jsonpath='{.data.token}' | base64 -d
+  # Or name an existing Secret with key "token".
+  tokenSecret: ""
+
+# The deployments the agent may restart, roll back or scale. Must equal policy.TARGETS (a test
+# checks): RBAC is a second lock behind the policy, so a policy bug still cannot touch anything
+# else, and a target missing here is a fix the policy allows that the cluster then refuses.
 actionableDeployments:
   - ledger-service
   - settlement-worker
   - pricing-api
   - redis-proxy
+  - postgres-proxy
   - loadgen
   - loadgen-spike
 

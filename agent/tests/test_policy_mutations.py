@@ -15,12 +15,13 @@ import pytest
 from watchstander import policy
 
 SOURCE = inspect.getsource(policy)
-MODES = ("read-only", "approve-all", "auto-tier1")
+MODES = ("read-only", "approve-all", "auto-tier1", "auto-tier-1")
+EXECUTABLE = (None, frozenset({"rollout-restart", "scale-deployment"}))
 KINDS = [*policy.CATALOG, "unknown-kind"]
 TARGETS = [*sorted(policy.TARGETS), "postgres", "kafka", None]
 
 
-def expected(kind, target, mode):
+def expected(kind, target, mode, executable=None):
     tier = {
         "rollout-restart": 1,
         "rollback-deployment": 1,
@@ -39,6 +40,10 @@ def expected(kind, target, mode):
     }
     if tier is None or target not in apps or mode == "read-only":
         return "deny"
+    if mode not in ("approve-all", "auto-tier1"):
+        return "deny"
+    if executable is not None and kind not in executable:
+        return "deny"
     if mode == "auto-tier1" and tier == 1:
         return "allow"
     return "needs-approval"
@@ -56,6 +61,9 @@ MUTANTS = [
     ('"purge-topic": 3,', '"purge-topic": 1,'),
     ('"scale-deployment": 2,', '"scale-deployment": 1,'),
     ('        "pricing-api",\n', '        "pricing-api",\n        "postgres",\n'),
+    ("if mode not in MODES:", "if False:"),
+    ("if executable is not None and kind not in executable:", "if False:"),
+    ("if executable is not None and kind not in executable:", "if executable is None:"),
 ]
 
 
@@ -70,12 +78,12 @@ def load(source):
 
 
 def agrees_with_spec(mod) -> bool:
-    for kind, target, mode in itertools.product(KINDS, TARGETS, MODES):
+    for kind, target, mode, ex in itertools.product(KINDS, TARGETS, MODES, EXECUTABLE):
         try:
-            got = mod.decide(kind, target, mode).decision
+            got = mod.decide(kind, target, mode, ex).decision
         except Exception:  # a guard that crashes is caught too
             return False
-        if got != expected(kind, target, mode):
+        if got != expected(kind, target, mode, ex):
             return False
     return True
 

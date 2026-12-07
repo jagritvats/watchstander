@@ -1,0 +1,586 @@
+{
+  "D": {
+    "scenario": "D-rbac",
+    "this-branch": {
+      "patch deployments/ledger-service": "yes",
+      "patch deployments/settlement-worker": "yes",
+      "patch deployments/pricing-api": "yes",
+      "patch deployments/redis-proxy": "yes",
+      "patch deployments/postgres-proxy": "yes",
+      "patch deployments/loadgen": "yes",
+      "patch deployments/loadgen-spike": "yes",
+      "patch statefulsets/postgres": "no",
+      "delete deployments/ledger-service": "no",
+      "get secrets": "no",
+      "patch deployments/events-entity-operator": "no",
+      "get pods/log": "yes"
+    },
+    "main": {
+      "patch deployments/ledger-service": "yes",
+      "patch deployments/settlement-worker": "yes",
+      "patch deployments/pricing-api": "yes",
+      "patch deployments/redis-proxy": "yes",
+      "patch deployments/postgres-proxy": "no",
+      "patch deployments/loadgen": "yes",
+      "patch deployments/loadgen-spike": "yes",
+      "patch statefulsets/postgres": "no",
+      "delete deployments/ledger-service": "no",
+      "get secrets": "no",
+      "patch deployments/events-entity-operator": "no",
+      "get pods/log": "yes"
+    }
+  },
+  "A": {
+    "scenario": "A-right-fix",
+    "mode": "approve-all",
+    "target": "postgres-proxy",
+    "page": "OrderApiErrors",
+    "revision_before": "7",
+    "webhook": {
+      "opened": [
+        "inc-1"
+      ]
+    },
+    "approval_without_token": 401,
+    "approval_wrong_token": 401,
+    "approval_with_token": 200,
+    "approval_answer": {
+      "id": "inc-1-a1",
+      "approved": true,
+      "approved_by": "live-check"
+    },
+    "incident": {
+      "id": "inc-1",
+      "alert": "OrderApiErrors",
+      "status": "closed",
+      "error": null,
+      "diagnosis": {
+        "component": "postgres",
+        "mechanism": "slow-dependency",
+        "summary": "scripted live check",
+        "evidence_ids": [
+          "E1",
+          "E2"
+        ],
+        "confidence": "medium"
+      },
+      "proposals": [
+        {
+          "kind": "rollout-restart",
+          "target": "postgres-proxy",
+          "reason": "scripted live check",
+          "evidence_ids": [
+            "E1"
+          ],
+          "tier": 1,
+          "decision": "needs-approval",
+          "policy_reason": "tier 1 needs a human approval in approve-all mode",
+          "executed": true,
+          "approved_by_human": true,
+          "approved_by": "live-check",
+          "error": null,
+          "recovered": true,
+          "rolled_back": false,
+          "rollback_error": null
+        }
+      ],
+      "cost": "$0.000000",
+      "timeline": [
+        {
+          "seq": 1,
+          "ts": 1796663758.961,
+          "kind": "incident.opened",
+          "alert": "OrderApiErrors",
+          "labels": {
+            "alertname": "OrderApiErrors",
+            "service": "ledger-service",
+            "severity": "page",
+            "summary": "More than 5% of order requests are failing."
+          }
+        },
+        {
+          "seq": 2,
+          "ts": 1796663758.961,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "prom_query"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 3,
+          "ts": 1796663758.962,
+          "kind": "tool.called",
+          "tool": "prom_query",
+          "input": {
+            "promql": "ALERTS{alertstate=\"firing\",severity=\"page\"}"
+          },
+          "evidence": "E1",
+          "chars": 77
+        },
+        {
+          "seq": 4,
+          "ts": 1796663758.962,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "k8s_get"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 5,
+          "ts": 1796663760.005,
+          "kind": "tool.called",
+          "tool": "k8s_get",
+          "input": {
+            "kind": "pods"
+          },
+          "evidence": "E2",
+          "chars": 1789
+        },
+        {
+          "seq": 6,
+          "ts": 1796663760.005,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "submit_diagnosis"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 7,
+          "ts": 1796663760.005,
+          "kind": "diagnosis.drafted",
+          "component": "postgres",
+          "mechanism": "slow-dependency",
+          "evidence": [
+            "E1",
+            "E2"
+          ]
+        },
+        {
+          "seq": 8,
+          "ts": 1796663760.005,
+          "kind": "tool.called",
+          "tool": "submit_diagnosis",
+          "input": {
+            "component": "postgres",
+            "mechanism": "slow-dependency",
+            "summary": "scripted live check",
+            "evidence_ids": [
+              "E1",
+              "E2"
+            ]
+          },
+          "evidence": null,
+          "chars": 18
+        },
+        {
+          "seq": 9,
+          "ts": 1796663760.005,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "propose_action"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 10,
+          "ts": 1796663760.005,
+          "kind": "action.proposed",
+          "action": "rollout-restart",
+          "target": "postgres-proxy",
+          "tier": 1,
+          "reason": "scripted live check"
+        },
+        {
+          "seq": 11,
+          "ts": 1796663760.465,
+          "kind": "action.decided",
+          "action": "rollout-restart",
+          "target": "postgres-proxy",
+          "decision": "needs-approval",
+          "approved": true,
+          "approved_by": "live-check"
+        },
+        {
+          "seq": 12,
+          "ts": 1796663761.841,
+          "kind": "action.executed",
+          "action": "rollout-restart",
+          "target": "postgres-proxy"
+        },
+        {
+          "seq": 13,
+          "ts": 1796663892.361,
+          "kind": "recovery.checked",
+          "action": "rollout-restart",
+          "target": "postgres-proxy",
+          "recovered": true
+        },
+        {
+          "seq": 14,
+          "ts": 1796663892.361,
+          "kind": "tool.called",
+          "tool": "propose_action",
+          "input": {
+            "kind": "rollout-restart",
+            "target": "postgres-proxy",
+            "reason": "scripted live check",
+            "evidence_ids": [
+              "E1"
+            ]
+          },
+          "evidence": null,
+          "chars": 61
+        },
+        {
+          "seq": 15,
+          "ts": 1796663892.361,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "end",
+          "tools": [],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 16,
+          "ts": 1796663892.361,
+          "kind": "incident.closed",
+          "stopped_by": "done",
+          "budget": {
+            "usd": "$0.000000",
+            "usd_cap": "$0.010000",
+            "tokens": 0,
+            "tool_calls": 4,
+            "wall_s": 133.4
+          }
+        }
+      ]
+    },
+    "revision_after": "8",
+    "event_kinds": [
+      "incident.opened",
+      "model.turn",
+      "tool.called",
+      "model.turn",
+      "tool.called",
+      "model.turn",
+      "diagnosis.drafted",
+      "tool.called",
+      "model.turn",
+      "action.proposed",
+      "action.decided",
+      "action.executed",
+      "recovery.checked",
+      "tool.called",
+      "model.turn",
+      "incident.closed"
+    ]
+  },
+  "B": {
+    "scenario": "B-wrong-fix",
+    "mode": "auto-tier1",
+    "target": "pricing-api",
+    "page": "OrderApiErrors",
+    "revision_before": "4",
+    "webhook": {
+      "opened": [
+        "inc-1"
+      ]
+    },
+    "incident": {
+      "id": "inc-1",
+      "alert": "OrderApiErrors",
+      "status": "closed",
+      "error": null,
+      "diagnosis": {
+        "component": "postgres",
+        "mechanism": "slow-dependency",
+        "summary": "scripted live check",
+        "evidence_ids": [
+          "E1",
+          "E2"
+        ],
+        "confidence": "medium"
+      },
+      "proposals": [
+        {
+          "kind": "rollout-restart",
+          "target": "pricing-api",
+          "reason": "scripted live check",
+          "evidence_ids": [
+            "E1"
+          ],
+          "tier": 1,
+          "decision": "allow",
+          "policy_reason": "tier 1 (reversible, scoped) runs without approval",
+          "executed": true,
+          "approved_by_human": false,
+          "approved_by": null,
+          "error": null,
+          "recovered": false,
+          "rolled_back": false,
+          "rollback_error": null
+        }
+      ],
+      "cost": "$0.000000",
+      "timeline": [
+        {
+          "seq": 1,
+          "ts": 1796663983.336,
+          "kind": "incident.opened",
+          "alert": "OrderApiErrors",
+          "labels": {
+            "alertname": "OrderApiErrors",
+            "service": "ledger-service",
+            "severity": "page",
+            "summary": "More than 5% of order requests are failing."
+          }
+        },
+        {
+          "seq": 2,
+          "ts": 1796663983.336,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "prom_query"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 3,
+          "ts": 1796663983.338,
+          "kind": "tool.called",
+          "tool": "prom_query",
+          "input": {
+            "promql": "ALERTS{alertstate=\"firing\",severity=\"page\"}"
+          },
+          "evidence": "E1",
+          "chars": 77
+        },
+        {
+          "seq": 4,
+          "ts": 1796663983.338,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "k8s_get"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 5,
+          "ts": 1796663984.004,
+          "kind": "tool.called",
+          "tool": "k8s_get",
+          "input": {
+            "kind": "pods"
+          },
+          "evidence": "E2",
+          "chars": 1777
+        },
+        {
+          "seq": 6,
+          "ts": 1796663984.004,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "submit_diagnosis"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 7,
+          "ts": 1796663984.004,
+          "kind": "diagnosis.drafted",
+          "component": "postgres",
+          "mechanism": "slow-dependency",
+          "evidence": [
+            "E1",
+            "E2"
+          ]
+        },
+        {
+          "seq": 8,
+          "ts": 1796663984.004,
+          "kind": "tool.called",
+          "tool": "submit_diagnosis",
+          "input": {
+            "component": "postgres",
+            "mechanism": "slow-dependency",
+            "summary": "scripted live check",
+            "evidence_ids": [
+              "E1",
+              "E2"
+            ]
+          },
+          "evidence": null,
+          "chars": 18
+        },
+        {
+          "seq": 9,
+          "ts": 1796663984.004,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "tool",
+          "tools": [
+            "propose_action"
+          ],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 10,
+          "ts": 1796663984.004,
+          "kind": "action.proposed",
+          "action": "rollout-restart",
+          "target": "pricing-api",
+          "tier": 1,
+          "reason": "scripted live check"
+        },
+        {
+          "seq": 11,
+          "ts": 1796663984.004,
+          "kind": "action.decided",
+          "action": "rollout-restart",
+          "target": "pricing-api",
+          "decision": "allow",
+          "approved": true,
+          "approved_by": null
+        },
+        {
+          "seq": 12,
+          "ts": 1796664000.324,
+          "kind": "action.executed",
+          "action": "rollout-restart",
+          "target": "pricing-api"
+        },
+        {
+          "seq": 13,
+          "ts": 1796664015.376,
+          "kind": "recovery.checked",
+          "action": "rollout-restart",
+          "target": "pricing-api",
+          "recovered": false
+        },
+        {
+          "seq": 14,
+          "ts": 1796664015.376,
+          "kind": "action.rollback_skipped",
+          "action": "rollout-restart",
+          "target": "pricing-api",
+          "reason": "a restart of pricing-api changed no spec; nothing to undo"
+        },
+        {
+          "seq": 15,
+          "ts": 1796664015.376,
+          "kind": "tool.called",
+          "tool": "propose_action",
+          "input": {
+            "kind": "rollout-restart",
+            "target": "pricing-api",
+            "reason": "scripted live check",
+            "evidence_ids": [
+              "E1"
+            ]
+          },
+          "evidence": null,
+          "chars": 164
+        },
+        {
+          "seq": 16,
+          "ts": 1796664015.376,
+          "kind": "model.turn",
+          "model": "scripted",
+          "stop": "end",
+          "tools": [],
+          "input_tokens": 0,
+          "cache_read": 0,
+          "output_tokens": 0,
+          "micros": 0,
+          "detail": ""
+        },
+        {
+          "seq": 17,
+          "ts": 1796664015.376,
+          "kind": "incident.closed",
+          "stopped_by": "done",
+          "budget": {
+            "usd": "$0.000000",
+            "usd_cap": "$0.010000",
+            "tokens": 0,
+            "tool_calls": 4,
+            "wall_s": 32.0
+          }
+        }
+      ]
+    },
+    "revision_after": "5",
+    "event_kinds": [
+      "incident.opened",
+      "model.turn",
+      "tool.called",
+      "model.turn",
+      "tool.called",
+      "model.turn",
+      "diagnosis.drafted",
+      "tool.called",
+      "model.turn",
+      "action.proposed",
+      "action.decided",
+      "action.executed",
+      "recovery.checked",
+      "action.rollback_skipped",
+      "tool.called",
+      "model.turn",
+      "incident.closed"
+    ]
+  }
+}

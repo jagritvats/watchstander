@@ -1,0 +1,36 @@
+22:40:07 ==== scenario D
+22:40:11 D this-branch: patch deployments/ledger-service=yes, patch deployments/settlement-worker=yes, patch deployments/pricing-api=yes, patch deployments/redis-proxy=yes, patch deployments/postgres-proxy=yes, patch deployments/loadgen=yes, patch deployments/loadgen-spike=yes, patch statefulsets/postgres=no, delete deployments/ledger-service=no, get secrets=no, patch deployments/events-entity-operator=no, get pods/log=yes
+22:40:15 D main: patch deployments/ledger-service=yes, patch deployments/settlement-worker=yes, patch deployments/pricing-api=yes, patch deployments/redis-proxy=yes, patch deployments/postgres-proxy=no, patch deployments/loadgen=yes, patch deployments/loadgen-spike=yes, patch statefulsets/postgres=no, delete deployments/ledger-service=no, get secrets=no, patch deployments/events-entity-operator=no, get pods/log=yes
+22:40:28 ==== scenario A
+22:40:28 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow', 'SettlementDeadLetters']
+22:40:48 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow', 'SettlementDeadLetters']
+22:41:08 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow', 'SettlementDeadLetters']
+22:41:28 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow', 'SettlementDeadLetters']
+22:41:48 waiting for quiet; firing: ['SettlementDeadLetters']
+22:42:08 waiting for quiet; firing: ['SettlementDeadLetters']
+22:42:28 waiting for quiet; firing: ['SettlementDeadLetters']
+22:42:48 waiting for quiet; firing: ['SettlementDeadLetters']
+22:43:08 waiting for quiet; firing: ['SettlementDeadLetters']
+22:43:28 waiting for quiet; firing: ['SettlementDeadLetters']
+22:43:48 waiting for quiet; firing: ['SettlementDeadLetters']
+22:44:08 waiting for quiet; firing: ['SettlementDeadLetters']
+22:44:28 quiet: no page firing
+22:44:28 injecting postgres-latency
+22:45:58 paged: OrderApiErrors (firing: ['OrderApiErrors'])
+22:45:58 webhook answered {'opened': ['inc-1']}
+22:46:00 approval: 401, 401, 200 {'id': 'inc-1-a1', 'approved': True, 'approved_by': 'live-check'}
+22:48:15 reverting: reset faults, restart postgres-proxy
+22:48:17 A-right-fix: status=closed executed=True recovered=True rolled_back=False approved_by=live-check
+22:48:17 A-right-fix: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'tool.called', 'model.turn', 'incident.closed']
+22:48:17 ==== scenario B
+22:48:17 quiet: no page firing
+22:48:17 injecting postgres-latency
+22:48:17 scenario B failed: Server disconnected without sending a response.
+22:48:32 ==== scenario B
+22:48:32 quiet: no page firing
+22:48:32 injecting postgres-latency
+22:49:43 paged: OrderApiErrors (firing: ['OrderApiErrors'])
+22:49:43 webhook answered {'opened': ['inc-1']}
+22:50:18 reverting: reset faults, restart postgres-proxy
+22:50:20 B-wrong-fix: status=closed executed=True recovered=False rolled_back=False approved_by=None
+22:50:20 B-wrong-fix: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'action.rollback_skipped', 'tool.called', 'model.turn', 'incident.closed']

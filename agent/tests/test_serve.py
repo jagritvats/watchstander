@@ -1,0 +1,107 @@
+"""`watchstander serve` as deployed: recovery is wired, approvals need a token, and the chart's
+RBAC lets the agent change exactly what the policy lets it change."""
+
+from pathlib import Path
+
+import httpx
+import yaml
+from typer.testing import CliRunner
+from watchstander import policy
+from watchstander.act import AlertRecoveryChecker, KubeExecutor
+from watchstander.api import Incident
+from watchstander.cli import app, build_service
+from watchstander.events import EventLog
+from watchstander.llm.base import ScriptedModel
+from watchstander.tools.signals import Signals
+
+CHART = Path(__file__).resolve().parents[2] / "deploy" / "helm" / "watchstander"
+
+
+def _signals(firing: list[str]) -> Signals:
+    def handler(request: httpx.Request) -> httpx.Response:
+        alerts = [
+            {"labels": {"alertname": a, "severity": "page"}, "state": "firing"} for a in firing
+        ]
+        return httpx.Response(200, json={"status": "success", "data": {"alerts": alerts}})
+
+    return Signals(
+        prometheus="http://prom.test", http=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+
+
+def _investigator(mode: str):
+    ex = KubeExecutor(context="ctx", namespace="payments", run=lambda cmd: (0, "", ""))
+    svc = build_service(
+        ScriptedModel([]),
+        mode=mode,
+        namespace="payments",
+        knowledge="",
+        max_usd="1.00",
+        recovery_timeout=42,
+        approval_token="t",
+        signals=_signals(["OrderApiErrors", "SettlementLagGrowing"]),
+        executor_factory=lambda: ex,
+    )
+    inc = Incident("inc-1", "OrderApiErrors", {}, EventLog())
+    return svc, svc.factory(inc.events, lambda p: True, inc), ex
+
+
+def test_serve_verifies_recovery_on_the_page_and_can_roll_back():
+    svc, inv, ex = _investigator("approve-all")
+    check = inv.recovery_check
+    assert isinstance(check, AlertRecoveryChecker)
+    assert check.alert == "OrderApiErrors"
+    assert check.timeout_seconds == 42
+    # pages already firing when the incident opened are not "new" pages caused by the action
+    assert check.initial_firing == {"OrderApiErrors", "SettlementLagGrowing"}
+    assert inv.executor is ex and inv.rollback == ex.rollback
+    assert svc.approval_token == "t"
+
+
+def test_read_only_serve_has_no_executor_and_no_recovery_check():
+    _, inv, _ = _investigator("read-only")
+    assert inv.executor is None and inv.recovery_check is None
+
+
+def test_serve_rejects_a_mistyped_mode():
+    out = CliRunner().invoke(app, ["serve", "--mode", "readonly"])
+    assert out.exit_code != 0 and "must be one of" in out.output
+
+
+def test_serve_will_not_act_with_unauthenticated_approvals(monkeypatch):
+    monkeypatch.delenv("WATCHSTANDER_APPROVAL_TOKEN", raising=False)
+    out = CliRunner().invoke(app, ["serve", "--mode", "approve-all"])
+    assert out.exit_code != 0 and "need a token" in out.output
+
+
+def test_chart_rbac_targets_equal_the_policy_targets():
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    assert set(values["actionableDeployments"]) == set(policy.TARGETS)
+
+
+def test_a_symptom_still_pending_at_the_page_is_not_a_new_page_later():
+    """Found live: postgres-latency paged on OrderApiErrors while OrderApiSlow was pending; when
+    OrderApiSlow fired after the fix, it was counted as a new page and recovery failed."""
+    from watchstander.act import firing_pages
+
+    states = {"at_open": [("OrderApiErrors", "firing"), ("OrderApiSlow", "pending")]}
+    states["after_fix"] = [("OrderApiSlow", "firing")]
+    phase = ["at_open"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        alerts = [
+            {"labels": {"alertname": n, "severity": "page"}, "state": s}
+            for n, s in states[phase[0]]
+        ] + [{"labels": {"alertname": "Watchdog", "severity": "none"}, "state": "firing"}]
+        return httpx.Response(200, json={"status": "success", "data": {"alerts": alerts}})
+
+    signals = Signals(
+        prometheus="http://prom.test", http=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    known = firing_pages(signals)
+    assert known == {"OrderApiErrors", "OrderApiSlow"}
+    phase[0] = "after_fix"
+    check = AlertRecoveryChecker(
+        signals, "OrderApiErrors", initial_firing=known, sleep=lambda s: None
+    )
+    assert check(None) is True  # the page cleared; OrderApiSlow is the same incident

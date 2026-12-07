@@ -2,6 +2,15 @@
 
 Screenshots and records from real runs, not mock-ups. Each one says where it came from.
 
+## 2026-12-07: the agent fixes, checked live before merging
+
+The real service (as `watchstander serve` builds it) against the k3d cluster, with a scripted
+model ($0): approvals over HTTP with a token, the right fix verified by the service's own recovery
+check, a wrong fix caught by the new page it caused and escalated, exact-revision rollback, and
+the chart's RBAC against main's. The first run found a bug in the recovery check (item 20 below).
+[`runs/2026-12-07-agent-fixes/`](runs/2026-12-07-agent-fixes/), script:
+[`verify_agent_fixes.py`](verify_agent_fixes.py).
+
 ## 2026-12-03: three faults on k3d, captured while they happened
 
 The oracle (a scripted agent that knows each answer) ran `ledger-pool-exhaustion`,
@@ -31,5 +40,5 @@ trace from inside it and the teardown check;
 
 ## Problems found by running it
 
-[`found-live.md`](found-live.md): nineteen problems that passed the unit tests and failed on a real
+[`found-live.md`](found-live.md): twenty problems that passed the unit tests and failed on a real
 cluster, with cause and fix.

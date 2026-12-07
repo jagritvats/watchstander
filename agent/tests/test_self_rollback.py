@@ -1,10 +1,10 @@
 import httpx
 import pytest
-from watchstander.act import AlertRecoveryChecker, KubeExecutor
+from watchstander.act import _REVISION, AlertRecoveryChecker, KubeExecutor
 from watchstander.budget import Budget
 from watchstander.events import EventLog
 from watchstander.llm.base import ScriptedModel, ToolCall, Turn, Usage
-from watchstander.loop import Investigator, Proposal
+from watchstander.loop import Investigator, NothingToRollBack, Proposal
 from watchstander.tools.base import Tool
 from watchstander.tools.signals import Signals
 
@@ -220,32 +220,126 @@ def test_recovery_fails_with_no_rollback_handler():
 # ---- KubeExecutor rollback & auto-wiring tests -------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["rollout-restart", "rollback-deployment"])
-def test_kube_executor_rollback_runs_undo_and_status(kind):
-    calls: list[list[str]] = []
+class FakeDeployment:
+    """kubectl for one deployment's revision number: undo bumps it, like the real thing."""
 
-    def fake_run(cmd: list[str]) -> tuple[int, str, str]:
-        calls.append(cmd)
+    def __init__(self, revision: int = 4) -> None:
+        self.revision = revision
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd: list[str]) -> tuple[int, str, str]:
+        self.calls.append(cmd[5:])
+        if cmd[5] == "get" and cmd[-1] == _REVISION:
+            return 0, f"{self.revision}\n", ""
+        if cmd[5:7] == ["rollout", "undo"]:
+            self.revision += 1
         return 0, "", ""
 
-    ex = KubeExecutor(context="ctx", namespace="shop", run=fake_run)
-    p = _make_proposal(kind, "pricing-api")
-    ex.rollback(p)
 
-    assert calls == [
-        ["kubectl", "--context", "ctx", "-n", "shop", "rollout", "undo", "deployment/pricing-api"],
-        [
-            "kubectl",
-            "--context",
-            "ctx",
-            "-n",
-            "shop",
-            "rollout",
-            "status",
-            "deployment/pricing-api",
-            "--timeout=300s",
-        ],
+def test_rolling_back_a_rollback_returns_to_the_exact_revision_before_it():
+    kube = FakeDeployment(revision=4)
+    ex = KubeExecutor(context="ctx", namespace="shop", run=kube)
+    p = _make_proposal("rollback-deployment", "pricing-api")
+    ex(p)
+    assert kube.revision == 5
+    kube.calls.clear()
+    ex.rollback(p)
+    assert kube.calls == [
+        ["get", "deployment/pricing-api", "-o", _REVISION],
+        ["rollout", "undo", "deployment/pricing-api", "--to-revision=4"],
+        ["rollout", "status", "deployment/pricing-api", "--timeout=300s"],
     ]
+
+
+def test_rollback_refuses_when_someone_rolled_out_after_the_agent():
+    kube = FakeDeployment(revision=4)
+    ex = KubeExecutor(context="ctx", namespace="shop", run=kube)
+    p = _make_proposal("rollback-deployment", "pricing-api")
+    ex(p)
+    kube.revision = 6  # a person deployed in the meantime
+    kube.calls.clear()
+    with pytest.raises(RuntimeError, match="rolled out again"):
+        ex.rollback(p)
+    assert not any("undo" in c for c in kube.calls)
+
+
+def test_rollback_without_a_recorded_revision_does_not_guess():
+    ex = KubeExecutor(context="ctx", namespace="shop", run=lambda cmd: (0, "", ""))
+    with pytest.raises(RuntimeError, match="no revision recorded"):
+        ex.rollback(_make_proposal("rollback-deployment", "pricing-api"))
+
+
+def test_a_restart_has_nothing_to_roll_back():
+    ex = KubeExecutor(context="ctx", namespace="shop", run=lambda cmd: pytest.fail(str(cmd)))
+    with pytest.raises(NothingToRollBack):
+        ex.rollback(_make_proposal("rollout-restart", "pricing-api"))
+
+
+def test_failed_recovery_after_a_restart_escalates_instead_of_undoing():
+    events = EventLog()
+    kube = FakeDeployment()
+    model = ScriptedModel(_action_turns("rollout-restart", "settlement-worker"))
+    r = Investigator(
+        model,
+        fake_tools(),
+        budget=Budget(max_micros=10**9),
+        mode="auto-tier1",
+        events=events,
+        executor=KubeExecutor(context="ctx", namespace="shop", run=kube),
+        recovery_check=lambda p: False,
+    ).run("HighErrorRate", {})
+    p = r.proposals[0]
+    assert p.executed and p.recovered is False and not p.rolled_back
+    assert events.of_kind("action.rollback_skipped")
+    assert not any("undo" in c for c in kube.calls)
+    assert "Escalate" in model.seen[2][-1]["results"][0]["content"]
+
+
+def test_an_executor_failure_is_recorded_not_swallowed():
+    def broken(p):
+        raise RuntimeError("deployments.apps is forbidden")
+
+    events = EventLog()
+    model = ScriptedModel(_action_turns())
+    r = Investigator(
+        model,
+        fake_tools(),
+        budget=Budget(max_micros=10**9),
+        mode="auto-tier1",
+        events=events,
+        executor=broken,
+        recovery_check=lambda p: pytest.fail("no recovery check after a failed action"),
+    ).run("HighErrorRate", {})
+    p = r.proposals[0]
+    assert not p.executed and "forbidden" in (p.error or "")
+    assert events.of_kind("action.failed")[0]["error"].endswith("forbidden")
+    assert "failed" in model.seen[2][-1]["results"][0]["content"]
+
+
+def test_kinds_the_executor_cannot_run_are_denied_and_never_reach_a_human():
+    asked = []
+    ex = KubeExecutor(context="ctx", namespace="shop", run=lambda cmd: pytest.fail(str(cmd)))
+    model = ScriptedModel(_action_turns("replay-dlq", "settlement-worker"))
+    r = Investigator(
+        model,
+        fake_tools(),
+        budget=Budget(max_micros=10**9),
+        mode="auto-tier1",
+        executor=ex,
+        approver=lambda p: asked.append(p) or True,
+    ).run("HighErrorRate", {})
+    p = r.proposals[0]
+    assert p.decision == "deny" and "no executor" in p.policy_reason
+    assert asked == [] and not p.executed
+    tools = Investigator(model, [], budget=Budget(max_micros=1), executor=ex).toolbox.tools
+    advertised = tools["propose_action"].description
+    assert "replay-dlq" not in advertised and "set-config" not in advertised
+    assert "rollout-restart" in advertised
+
+
+def test_an_unknown_mode_is_refused_up_front():
+    with pytest.raises(ValueError, match="mode must be one of"):
+        Investigator(ScriptedModel([]), [], budget=Budget(max_micros=1), mode="readonly")  # type: ignore[arg-type]
 
 
 def test_kube_executor_scale_captures_and_restores_previous_replicas():
@@ -356,16 +450,11 @@ def test_kube_executor_rollback_defence_in_depth_permission_error(kind, target):
 
 
 def test_investigator_auto_wires_kube_executor_rollback():
-    calls: list[list[str]] = []
-
-    def fake_run(cmd: list[str]) -> tuple[int, str, str]:
-        calls.append(cmd)
-        return 0, "", ""
-
-    ex = KubeExecutor(context="ctx", namespace="shop", run=fake_run)
+    kube = FakeDeployment(revision=7)
+    ex = KubeExecutor(context="ctx", namespace="shop", run=kube)
     events = EventLog()
     r = Investigator(
-        ScriptedModel(_action_turns("rollout-restart", "settlement-worker")),
+        ScriptedModel(_action_turns("rollback-deployment", "settlement-worker")),
         fake_tools(),
         budget=Budget(max_micros=10**9),
         mode="auto-tier1",
@@ -379,8 +468,8 @@ def test_investigator_auto_wires_kube_executor_rollback():
     assert p.recovered is False
     assert p.rolled_back is True
     assert events.of_kind("action.rolled_back")
-    assert any(cmd[-3:] == ["rollout", "restart", "deployment/settlement-worker"] for cmd in calls)
-    assert any(cmd[-3:] == ["rollout", "undo", "deployment/settlement-worker"] for cmd in calls)
+    assert ["rollout", "undo", "deployment/settlement-worker"] in kube.calls
+    assert ["rollout", "undo", "deployment/settlement-worker", "--to-revision=7"] in kube.calls
 
 
 # ---- AlertRecoveryChecker tests ----------------------------------------------------------------

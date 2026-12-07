@@ -25,12 +25,20 @@ spec:
             - --effort={{ .Values.model.effort }}
             - --mode={{ .Values.mode }}
             - --max-usd={{ .Values.maxUsdPerIncident }}
+            - --namespace={{ .Values.targetNamespace }}
+            - --recovery-timeout={{ .Values.recoveryTimeoutSeconds }}
             {{- if .Values.model.baseUrl }}
             - --base-url={{ .Values.model.baseUrl }}
             {{- end }}
             {{- if .Values.model.allowCloud }}
             - --allow-cloud
             {{- end }}
+          env:
+            - name: WATCHSTANDER_APPROVAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.approvals.tokenSecret | default (printf "%s-approvals" .Release.Name) }}
+                  key: token
           {{- if .Values.model.apiKeySecret }}
           envFrom:
             - secretRef:
