@@ -108,7 +108,13 @@ class KubeExecutor:
 
 
 def firing_pages(signals: Signals) -> frozenset[str]:
-    """Page alerts firing right now; recovery checks treat these as already known."""
+    """Page alerts firing *or pending* right now; recovery checks treat these as already known.
+
+    Pending counts: one fault often raises several symptoms, and the second one may still be
+    inside its `for:` window when the first one pages. Seen live: postgres-latency paged on
+    OrderApiErrors while OrderApiSlow was pending; it fired a minute later and, counted as a new
+    page caused by the fix, failed a recovery that was in fact under way.
+    """
     try:
         alerts = signals._get(f"{signals.prometheus}/api/v1/alerts", {})["data"]["alerts"]
     except Exception:
@@ -116,7 +122,7 @@ def firing_pages(signals: Signals) -> frozenset[str]:
     return frozenset(
         a.get("labels", {}).get("alertname", "")
         for a in alerts
-        if a.get("state") == "firing" and a.get("labels", {}).get("severity") == "page"
+        if a.get("state") in ("firing", "pending") and a.get("labels", {}).get("severity") == "page"
     ) - {""}
 
 

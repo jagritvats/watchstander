@@ -77,3 +77,31 @@ def test_serve_will_not_act_with_unauthenticated_approvals(monkeypatch):
 def test_chart_rbac_targets_equal_the_policy_targets():
     values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
     assert set(values["actionableDeployments"]) == set(policy.TARGETS)
+
+
+def test_a_symptom_still_pending_at_the_page_is_not_a_new_page_later():
+    """Found live: postgres-latency paged on OrderApiErrors while OrderApiSlow was pending; when
+    OrderApiSlow fired after the fix, it was counted as a new page and recovery failed."""
+    from watchstander.act import firing_pages
+
+    states = {"at_open": [("OrderApiErrors", "firing"), ("OrderApiSlow", "pending")]}
+    states["after_fix"] = [("OrderApiSlow", "firing")]
+    phase = ["at_open"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        alerts = [
+            {"labels": {"alertname": n, "severity": "page"}, "state": s}
+            for n, s in states[phase[0]]
+        ] + [{"labels": {"alertname": "Watchdog", "severity": "none"}, "state": "firing"}]
+        return httpx.Response(200, json={"status": "success", "data": {"alerts": alerts}})
+
+    signals = Signals(
+        prometheus="http://prom.test", http=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    known = firing_pages(signals)
+    assert known == {"OrderApiErrors", "OrderApiSlow"}
+    phase[0] = "after_fix"
+    check = AlertRecoveryChecker(
+        signals, "OrderApiErrors", initial_firing=known, sleep=lambda s: None
+    )
+    assert check(None) is True  # the page cleared; OrderApiSlow is the same incident
