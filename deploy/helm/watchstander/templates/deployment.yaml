@@ -10,6 +10,8 @@ spec:
   template:
     metadata:
       labels: {app: watchstander}
+      annotations:
+        checksum/scope: {{ toYaml .Values.scope | sha256sum }}
     spec:
       serviceAccountName: watchstander
       securityContext:
@@ -23,10 +25,7 @@ spec:
             - --provider={{ .Values.model.provider }}
             - --model={{ .Values.model.name }}
             - --effort={{ .Values.model.effort }}
-            - --mode={{ .Values.mode }}
-            - --max-usd={{ .Values.maxUsdPerIncident }}
-            - --namespace={{ .Values.targetNamespace }}
-            - --recovery-timeout={{ .Values.recoveryTimeoutSeconds }}
+            - --config=/etc/watchstander/scope.yaml
             {{- if .Values.model.baseUrl }}
             - --base-url={{ .Values.model.baseUrl }}
             {{- end }}
@@ -55,9 +54,12 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
+            - {name: scope, mountPath: /etc/watchstander, readOnly: true}
           resources: {{- toYaml .Values.resources | nindent 12 }}
       volumes:
         - {name: tmp, emptyDir: {}}
+        - name: scope
+          configMap: {name: {{ .Release.Name }}-scope}
 ---
 apiVersion: v1
 kind: Service

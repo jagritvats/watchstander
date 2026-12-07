@@ -15,11 +15,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .loop import NothingToRollBack, Proposal
-from .policy import CATALOG, TARGETS
+from .policy import CATALOG
+from .scope import DEFAULT_SCOPE, Scope
 from .tools.kube import Runner, _default_context, _run, kubectl_base, name_ok
 from .tools.signals import Signals
 
-MAX_REPLICAS = 6
 #: The kinds this executor can carry out. The policy denies the rest, so no one approves them.
 SUPPORTED = frozenset({"rollout-restart", "rollback-deployment", "scale-deployment"})
 _REVISION = r"jsonpath={.metadata.annotations.deployment\.kubernetes\.io/revision}"
@@ -30,17 +30,26 @@ class KubeExecutor:
     context: str = field(default_factory=_default_context)
     namespace: str = "shop"
     run: Runner = field(default=_run)
-    #: For scale-deployment, the replica count to set (the agent proposes; a human approves).
+    #: For scale-deployment without a proposed count, the replica count to set.
     replicas: int = 2
     supported: frozenset[str] = SUPPORTED
+    #: Re-checked here (defence in depth): only the scope's targets, never tier 3.
+    scope: Scope = DEFAULT_SCOPE
     _previous_replicas: dict[str, int] = field(default_factory=dict, repr=False)
     #: target -> (revision before the rollback, revision it produced)
     _revisions: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
 
     def _guard(self, p: Proposal, what: str) -> str:
-        if CATALOG.get(p.kind, 99) >= 3 or p.target is None or p.target not in TARGETS:
+        t = self.scope.target(p.target)
+        tier = max(CATALOG.get(p.kind, 99), self.scope.tier_of(p.kind))
+        if tier >= 3 or t is None or not t.allows(p.kind):
             raise PermissionError(f"refusing {what}{p.kind} on {p.target}")
-        return f"deployment/{name_ok(p.target)}"
+        return f"deployment/{name_ok(t.name)}"
+
+    def _replicas(self, p: Proposal) -> int:
+        bounds = self.scope.target(p.target).replicas  # type: ignore[union-attr]
+        wanted = p.params.get("replicas", self.replicas)
+        return max(bounds.min, min(int(wanted), bounds.max))
 
     def __call__(self, p: Proposal) -> None:
         dep = self._guard(p, "")
@@ -61,7 +70,7 @@ class KubeExecutor:
                 prev = None
             if prev is not None and prev >= 0:
                 self._previous_replicas[p.target] = prev  # type: ignore[index]
-            self._k("scale", dep, f"--replicas={max(0, min(self.replicas, MAX_REPLICAS))}")
+            self._k("scale", dep, f"--replicas={self._replicas(p)}")
         else:
             raise NotImplementedError(f"no executor for {p.kind}")
         self._k("rollout", "status", dep, "--timeout=300s")

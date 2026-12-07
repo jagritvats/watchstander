@@ -1,0 +1,276 @@
+# Scope and policy
+
+What watchstander may look at and change comes from one file, the **scope**. The **policy** decides
+each action the model proposes, and you can extend it with your own rules. This page covers both.
+
+- [The rule that does not bend](#the-rule-that-does-not-bend)
+- [Quick start](#quick-start)
+- [Scope file reference](#scope-file-reference)
+- [How a proposed action is decided](#how-a-proposed-action-is-decided)
+- [Extending the policy](#extending-the-policy)
+- [Recipes](#recipes)
+- [What the model sees](#what-the-model-sees)
+- [Deploying with Helm](#deploying-with-helm)
+- [How this is tested](#how-this-is-tested)
+
+## The rule that does not bend
+
+**Configuration may narrow what the code allows, never widen it.** The ceilings live in code. A
+scope that tries to pass one fails to load, and the error names the setting:
+
+| ceiling (in code) | what a scope may do | refused |
+|---|---|---|
+| action kinds: `policy.CATALOG` | switch a kind off, allow it on some targets only | unknown kinds (`kubectl-exec`) |
+| tiers: 1 scoped and reversible, 2 wide, 3 irreversible | raise a tier (restart becomes tier 2 and needs approval) | lowering a tier; enabling or allowing any tier-3 kind (purge, delete) |
+| modes: `read-only` < `approve-all` < `auto-tier1` | a stricter mode for one target | a looser one (a target mode never loosens the global mode) |
+| readable kinds: `tools.kube.KINDS` | read fewer kinds | `secrets`, or any kind not in the list |
+| replicas: at most 50 | set per-target bounds | bounds above 50, or min above max |
+| policy rules | add restrictions | rules that allow: they cannot (see below) |
+
+Unknown keys are errors too, so a typo such as `mod: auto-tier1` cannot silently do nothing.
+
+With no scope file, the built-in default reproduces the original behaviour exactly: the shop demo's
+seven deployments, `approve-all`, no limits. Recorded benchmark runs still replay.
+
+## Quick start
+
+```bash
+uv run watchstander config check --config examples/scope/shop.yaml
+uv run watchstander config explain rollout-restart ledger-service --config examples/scope/strict.yaml
+uv run watchstander config explain scale-deployment pricing-api --replicas 9 --mode auto-tier1
+uv run watchstander serve --config my-scope.yaml          # or WATCHSTANDER_CONFIG=my-scope.yaml
+```
+
+`config check` validates the file, loads the plugins, and prints per target what the agent may do
+and in which mode. `config explain` prints the verdict for one action, the core's verdict, and the
+rules that were consulted. Every command (`serve`, `investigate`, `tools`, `mcp`) takes `--config`.
+Flags given on the command line (`--mode`, `--namespace`, `--knowledge`, `--max-usd`,
+`--recovery-timeout`) override the file, and the result is validated again.
+
+Examples: [`examples/scope/shop.yaml`](../examples/scope/shop.yaml) (the demo, as the chart deploys
+it), [`generic.yaml`](../examples/scope/generic.yaml) (a starting point for your own app),
+[`strict.yaml`](../examples/scope/strict.yaml) (per-target modes, freezes, declarative rules, a plugin).
+
+## Scope file reference
+
+```yaml
+version: 1                       # required to be 1 when given
+namespace: shop                  # the namespace the agent reads and acts in
+mode: approve-all                # read-only | approve-all | auto-tier1
+
+kinds:                           # per action kind; only narrowing settings
+  set-config: {enabled: false}   # off everywhere
+  rollback-deployment: {tier: 2} # raise a tier: now it needs a human
+
+targets:                         # the Deployments the agent may change; nothing else
+  - name: ledger-service
+    mode: read-only              # stricter than the global mode, for this target only
+  - name: pricing-api
+    actions: [rollout-restart, rollback-deployment]   # default: every enabled kind
+    replicas: {min: 2, max: 8}   # bounds for scale-deployment (default 1..6, ceiling 50)
+
+policy:
+  limits:
+    max_actions_per_incident: 3  # default: no cap
+    cooldown_seconds: 600        # per target, across incidents (default 0: off)
+  freeze:                        # change windows; during one, actions are denied (or need approval)
+    - days: [sat, sun]           # default: every day
+      start: "00:00"             # HH:MM, default 00:00
+      end: "24:00"               # default 24:00; a window may cross midnight (22:00-06:00)
+      timezone: UTC              # IANA name
+      then: deny                 # deny | needs-approval
+      reason: weekend freeze
+  rules:                         # declarative rules, see below
+    - name: payment-restarts-ask
+      kinds: [rollout-restart]
+      targets: [settlement-worker]
+      min_tier: 1                # match only kinds at this tier or above
+      then: needs-approval       # deny | needs-approval
+      reason: a human's call
+  plugins:                       # Python rules, "module:attr"; they run inside the agent
+    - watchstander.contrib.rules:business_hours_only_for_wide_actions
+
+read:
+  kinds: [pods, deployments, replicasets, services, endpoints, events, configmaps]
+  kafka: false                   # Kafka admin tools (exec into the broker); default: the env var
+  knowledge: [runbooks]          # runbook and past-incident directories
+
+system:                          # what the model is told about the system it guards
+  summary: a small payments system
+  description: |-
+    - ledger-service (Java): ...
+  components: [ledger-service, postgres, ...]   # what a diagnosis may name; "none" is added
+
+budget: {max_usd: "1.00", max_tool_calls: 60, max_wall_seconds: 900}
+recovery_timeout_seconds: 120    # how long the page has to clear before the agent rolls back
+approval_timeout_seconds: 600    # an unanswered approval counts as declined
+dedup_labels: [service, namespace]   # one incident per alertname + these labels
+```
+
+## How a proposed action is decided
+
+```
+model proposes ──> core policy (policy.decide) ──deny──> recorded as a recommendation
+                         │ allow / needs-approval
+                         v
+                   rules, in order ──> the strictest answer wins ──> needs-approval: a human
+                                                                ──> allow: the executor runs it
+```
+
+1. **The core** (`agent/watchstander/policy.py`): is the kind known and below tier 3, enabled in
+   this scope, the target in scope, the kind allowed on that target, the effective mode (the
+   stricter of the global and the target's) able to run it, and the executor able to perform it?
+   A deny here is final, and no rule runs.
+2. **The rules** (`agent/watchstander/rules.py`): each rule sees a `Request` and answers nothing,
+   `needs-approval` or `deny`. The strictest answer wins, and the first deny stops the chain.
+
+The built-in rules, configured by the scope's `policy:` block:
+
+| rule | what it does |
+|---|---|
+| `max-actions-per-incident` | denies once this incident has taken N actions |
+| `cooldown` | denies an action on a target that was changed less than N seconds ago, by any incident |
+| `one-action-per-target` | denies while another incident is acting on the same target |
+| `replica-bounds` | denies a scale outside the target's `replicas` bounds, or a count that is not a whole number |
+| `freeze:<reason>` | denies (or asks a human) inside a freeze window |
+| declarative `policy.rules` | restricts when every given condition matches |
+
+**Guarantees.** Rules can only restrict:
+
+- a rule cannot allow anything; one that answers `allow` is treated as a bug and *denies*;
+- a rule that raises denies, and the reason names it (fail closed);
+- adding any rule never makes a decision more permissive than it was without it.
+
+## Extending the policy
+
+### Declarative rules (no code)
+
+Put them under `policy.rules`. All conditions that are given must match: `kinds`, `targets`,
+`min_tier` (1 or 2). `then` is `needs-approval` (the default) or `deny`.
+
+### Python rules
+
+A rule is a function decorated with `@rule(name)`. It takes a `Request` and returns `None` (no
+opinion) or `(decision, reason)` with decision `"deny"` or `"needs-approval"`:
+
+```python
+# acme/watchstander_rules.py
+from watchstander.rules import Request, rule
+
+@rule("no-restarts-during-peak")
+def no_restarts_during_peak(req: Request):
+    if req.kind == "rollout-restart" and 17 <= req.now.hour < 20:   # req.now is UTC
+        return "needs-approval", "peak hours: a person decides"
+    return None
+```
+
+A `Request` carries `kind`, `target`, `tier` (effective), `mode`, `incident`, `params` (for
+example `{"replicas": 4}`), `scope`, `history` (every past action, from all incidents: incident,
+kind, target, time, whether it ran), `busy` (target → the incident acting on it now) and `now`.
+
+A plugin entry can also be a **factory** that builds rules from the scope:
+
+```python
+def factory(scope):
+    protected = {t.name for t in scope.targets if t.name.endswith("-db-proxy")}
+
+    @rule("db-proxies-need-a-person")
+    def check(req):
+        if req.target in protected:
+            return "needs-approval", f"{req.target} fronts a database"
+    return [check]
+```
+
+Load either from the scope file:
+
+```yaml
+policy:
+  plugins:
+    - acme.watchstander_rules:no_restarts_during_peak
+    - acme.watchstander_rules:factory
+```
+
+The module must be importable by the agent (installed in its image, or on `PYTHONPATH`).
+`config check` imports every plugin, so a typo fails there, not during an incident. Plugins run
+inside the agent with its permissions: list only code you trust. Examples to copy are in
+[`agent/watchstander/contrib/rules.py`](../agent/watchstander/contrib/rules.py).
+
+### Building a policy in code
+
+```python
+from watchstander.rules import Policy
+from watchstander.scope import load_scope
+
+policy = (
+    Policy.builder(load_scope("my-scope.yaml"))      # built-in, declarative and plugin rules
+    .require_approval_when("ask-for-api", targets=("api",))
+    .deny_when("no-scaling", kinds=("scale-deployment",))
+    .add(no_restarts_during_peak)
+    .build()
+)
+policy.decide("rollout-restart", "api", "auto-tier1", incident="inc-1", history=history)
+```
+
+Pass it to the `Investigator` (`policy=...`) or to `build_service`. The investigator checks that
+the policy was built for the same scope it was given.
+
+## Recipes
+
+**Watch, do not touch, one service.** `targets: [{name: ledger-service, mode: read-only}]`. The
+agent still diagnoses it and records what it would do.
+
+**Let tier 1 run alone, except on the payment path.** Global `mode: auto-tier1`, and either
+`mode: approve-all` on those targets or a declarative rule with `then: needs-approval`.
+
+**No changes at the weekend.** A `freeze` with `days: [sat, sun]`.
+
+**Business hours for wide actions.** The plugin
+`watchstander.contrib.rules:business_hours_only_for_wide_actions`.
+
+**Recommend only, everywhere.** `mode: read-only`. The chart then grants no write verbs at all.
+
+## What the model sees
+
+The scope shapes the prompt and the tools, so the model is not offered what the policy will refuse:
+
+- the system prompt is built from `system.summary`, `system.description` and `namespace`;
+- `submit_diagnosis` accepts only `system.components` (plus `none`);
+- `propose_action` lists the kinds that are enabled, allowed on some target, and runnable by the
+  attached executor, and names the targets. When scaling is possible it takes `replicas`;
+- `k8s_get` and `k8s_describe` accept only `read.kinds`.
+
+With the default scope and no executor (the benchmark's setup) the prompt and tools are byte for
+byte what they were before scopes existed, so recorded runs replay unchanged.
+
+## Deploying with Helm
+
+The chart's `scope:` value *is* the scope file. It is rendered into a ConfigMap, passed with
+`--config`, and the same `targets` become the RBAC Role's `resourceNames`, so the policy and the
+cluster cannot disagree. In `read-only` mode the Role grants no write verbs. Changing the scope
+rolls the pod (checksum annotation).
+
+Put your scope under a top-level `scope:` key in a values file. Helm merges it over the chart's:
+keys you leave out keep the chart's values (the shop demo's), and lists such as `targets` are
+replaced whole. To see exactly what the agent will get, render it:
+`helm template watchstander deploy/helm/watchstander -f my-values.yaml --show-only templates/scope-configmap.yaml`.
+Check the file first:
+
+```bash
+uv run watchstander config check --config my-scope.yaml
+# my-values.yaml:  scope: <the contents of my-scope.yaml, indented>
+helm upgrade --install watchstander deploy/helm/watchstander -n watchstander -f my-values.yaml
+```
+
+Inside the image the runbooks are at `/app/runbooks`, so use that in `read.knowledge`.
+
+## How this is tested
+
+- `agent/tests/test_policy_mutations.py`: the core is checked exhaustively against an independent
+  restatement of the rules, over the default scope and a custom one, and 19 planted one-token bugs
+  (a flipped tier, a dropped scope check, a looser mode) must each fail it.
+- `agent/tests/test_rules.py`: every built-in rule; the fail-closed guarantees; a property test
+  that 300 random rule chains never loosen a decision; plugins; and a mutation suite for the
+  engine itself.
+- `agent/tests/test_scope.py`: every ceiling is refused with the setting named; the default scope
+  equals the built-in behaviour; every file in `examples/scope/` loads.
+- `agent/tests/test_serve.py`: the chart's `scope:` is valid and its targets are the RBAC targets.

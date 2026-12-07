@@ -1,0 +1,30 @@
+# The shop demo, as the Helm chart deploys it: the built-in targets, with the recommended
+# limits turned on. Validate with:
+#   uv run watchstander config check --config examples/scope/shop.yaml
+version: 1
+namespace: shop
+mode: approve-all            # read-only | approve-all | auto-tier1
+
+targets:
+  - name: ledger-service
+  - name: settlement-worker
+  - name: pricing-api
+  - name: redis-proxy
+  - name: postgres-proxy
+  - name: loadgen
+    actions: [rollout-restart, scale-deployment]
+    replicas: {min: 0, max: 2}
+  - name: loadgen-spike
+    actions: [rollout-restart, scale-deployment]
+    replicas: {min: 0, max: 2}
+
+policy:
+  limits:
+    max_actions_per_incident: 3
+    cooldown_seconds: 600
+
+read:
+  knowledge: [runbooks]
+
+recovery_timeout_seconds: 120
+approval_timeout_seconds: 600

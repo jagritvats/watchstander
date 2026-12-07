@@ -3,6 +3,12 @@
 watchstander tools                                     list the agent's tools
 watchstander investigate --alert OrderApiErrors \\
     --provider anthropic --model claude-opus-5-5 --allow-cloud --max-usd 1
+watchstander serve --config watchstander.yaml          webhook + approval page
+watchstander config check --config watchstander.yaml   validate and print the effective scope
+watchstander config explain scale-deployment ledger-service --replicas 4
+
+Every command takes --config (or WATCHSTANDER_CONFIG): the scope file, see docs/scope.md.
+Flags given explicitly override the file.
 """
 
 from __future__ import annotations
@@ -10,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -20,21 +27,57 @@ from .llm import build_model
 from .loop import Investigator
 from .money import fmt, usd
 from .policy import MODES
+from .scope import Scope, ScopeError, load_scope, parse_scope
 from .tools import read_tools
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+config_app = typer.Typer(no_args_is_help=True, help="Validate and explain a scope file.")
+app.add_typer(config_app, name="config")
 console = Console()
 
+CONFIG = typer.Option(
+    None, "--config", envvar="WATCHSTANDER_CONFIG", help="scope file (YAML); see docs/scope.md"
+)
 
-def _mode(value: str) -> str:
-    if value not in MODES:
+
+def _mode(value: str | None) -> str | None:
+    if value is not None and value not in MODES:
         raise typer.BadParameter(f"must be one of {', '.join(MODES)}")
     return value
 
 
+def scope_from(config: Path | None, **overrides: Any) -> Scope:
+    """The scope file (or the default), with explicitly given flags applied and re-validated."""
+    try:
+        scope = load_scope(config) if config else load_scope(None)
+    except ScopeError as e:
+        raise typer.BadParameter(str(e), param_hint="--config") from None
+    data = scope.model_dump()
+    for key, value in overrides.items():
+        if value is None:
+            continue
+        node = data
+        *path, last = key.split(".")
+        for part in path:
+            node = node[part]
+        node[last] = value
+    try:
+        return parse_scope(data, source=str(config or "default scope"))
+    except ScopeError as e:
+        raise typer.BadParameter(str(e)) from None
+
+
+def _knowledge(value: str | None) -> list[str] | None:
+    return [d for d in value.split(os.pathsep) if d] if value is not None else None
+
+
 @app.command()
-def tools(knowledge: str = typer.Option("runbooks")) -> None:
-    for t in read_tools(knowledge=knowledge):
+def tools(
+    knowledge: str = typer.Option(None, help="runbook/incident dirs (os.pathsep-joined)"),
+    config: Path = CONFIG,
+) -> None:
+    scope = scope_from(config, **{"read.knowledge": _knowledge(knowledge)})
+    for t in read_tools(scope=scope):
         console.print(f"[bold]{t.name}[/bold]  {t.description}")
 
 
@@ -50,12 +93,19 @@ def investigate(
     effort: str = typer.Option("medium"),
     replay: str = typer.Option("auto", help="record | replay | auto"),
     cache: Path = typer.Option(Path("runs/turns.sqlite")),
-    max_usd: str = typer.Option("1.00", help="hard spend cap for this investigation"),
+    max_usd: str = typer.Option(None, help="hard spend cap for this investigation"),
     allow_cloud: bool = typer.Option(False, help="permit paid model calls"),
     events: Path = typer.Option(None, help="write the event timeline here (JSONL)"),
-    knowledge: str = typer.Option("runbooks", help="runbook/incident dirs (os.pathsep-joined)"),
-    namespace: str = typer.Option("shop", help="namespace the tools read"),
+    knowledge: str = typer.Option(None, help="runbook/incident dirs (os.pathsep-joined)"),
+    namespace: str = typer.Option(None, help="namespace the tools read"),
+    config: Path = CONFIG,
 ) -> None:
+    """Investigate one alert from the command line. Read-only: nothing is executed."""
+    scope = scope_from(
+        config,
+        namespace=namespace,
+        **{"read.knowledge": _knowledge(knowledge), "budget.max_usd": max_usd},
+    )
     labels = dict(kv.split("=", 1) for kv in label)
     chat = build_model(
         provider,
@@ -68,9 +118,10 @@ def investigate(
     )
     inv = Investigator(
         chat,
-        read_tools(knowledge=knowledge, namespace=namespace),
-        budget=Budget(max_micros=usd(max_usd)),
+        read_tools(scope=scope),
+        budget=_budget(scope),
         events=EventLog(events),
+        scope=scope,
     )
     r = inv.run(alert, labels)
     d = r.diagnosis
@@ -98,33 +149,41 @@ def serve(
     base_url: str = typer.Option(None),
     effort: str = typer.Option("medium"),
     mode: str = typer.Option(
-        "approve-all", help="read-only | approve-all | auto-tier1", callback=_mode
+        None, help="read-only | approve-all | auto-tier1 (default: the scope's)", callback=_mode
     ),
-    max_usd: str = typer.Option("1.00", help="spend cap per incident"),
+    max_usd: str = typer.Option(None, help="spend cap per incident"),
     allow_cloud: bool = typer.Option(False, help="permit paid model calls"),
     cache: Path = typer.Option(Path("runs/turns.sqlite")),
     host: str = typer.Option("127.0.0.1"),
     port: int = typer.Option(8090),
-    knowledge: str = typer.Option("runbooks", help="runbook/incident dirs (os.pathsep-joined)"),
-    namespace: str = typer.Option("shop", help="namespace the agent reads and acts in"),
-    recovery_timeout: float = typer.Option(120, help="seconds to wait for the page to clear"),
+    knowledge: str = typer.Option(None, help="runbook/incident dirs (os.pathsep-joined)"),
+    namespace: str = typer.Option(None, help="namespace the agent reads and acts in"),
+    recovery_timeout: float = typer.Option(None, help="seconds to wait for the page to clear"),
     approval_token_env: str = typer.Option(
         "WATCHSTANDER_APPROVAL_TOKEN", help="env var holding the bearer token for approvals"
     ),
     allow_anonymous_approvals: bool = typer.Option(
         False, help="let anyone who reaches the port approve (local experiments only)"
     ),
+    config: Path = CONFIG,
 ) -> None:
     """Run the Alertmanager webhook and the approval page."""
     import uvicorn
 
     from .api import create_app
 
+    scope = scope_from(
+        config,
+        mode=mode,
+        namespace=namespace,
+        recovery_timeout_seconds=recovery_timeout,
+        **{"read.knowledge": _knowledge(knowledge), "budget.max_usd": max_usd},
+    )
     token = os.environ.get(approval_token_env, "")
-    if mode != "read-only" and not token and not allow_anonymous_approvals:
+    if scope.mode != "read-only" and not token and not allow_anonymous_approvals:
         raise typer.BadParameter(
-            f"{mode} executes actions, so approvals need a token: set {approval_token_env}, "
-            "or pass --allow-anonymous-approvals for a local experiment",
+            f"{scope.mode} executes actions, so approvals need a token: set "
+            f"{approval_token_env}, or pass --allow-anonymous-approvals for a local experiment",
             param_hint="--mode",
         )
 
@@ -137,16 +196,7 @@ def serve(
         effort=effort,
         allow_cloud=allow_cloud,
     )
-
-    service = build_service(
-        chat,
-        mode=mode,
-        namespace=namespace,
-        knowledge=knowledge,
-        max_usd=max_usd,
-        recovery_timeout=recovery_timeout,
-        approval_token=token or None,
-    )
+    service = build_service(chat, scope=scope, approval_token=token or None)
     uvicorn.run(create_app(service), host=host, port=port)
 
 
@@ -154,57 +204,156 @@ def serve(
 def mcp(
     http: bool = typer.Option(False, help="serve streamable HTTP instead of stdio"),
     port: int = typer.Option(8091),
-    knowledge: str = typer.Option("runbooks", help="runbook/incident dirs (os.pathsep-joined)"),
+    knowledge: str = typer.Option(None, help="runbook/incident dirs (os.pathsep-joined)"),
+    config: Path = CONFIG,
 ) -> None:
     """Serve the read-only tools over MCP (the Claude Code baseline uses this)."""
     from .mcp_server import build_server
 
-    server = build_server(read_tools(knowledge=knowledge))
+    scope = scope_from(config, **{"read.knowledge": _knowledge(knowledge)})
+    server = build_server(read_tools(scope=scope))
     if http:
         server.run("streamable-http", port=port)
     else:
         server.run("stdio")
 
 
+# ---- config ------------------------------------------------------------------------------
+
+
+@config_app.command("check")
+def config_check(config: Path = CONFIG, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Validate the scope file and print what the agent may do under it."""
+    from .rules import Policy
+
+    scope = scope_from(config)
+    try:
+        policy = Policy.from_scope(scope)
+    except Exception as e:  # a plugin that does not import, or is not a rule
+        raise typer.BadParameter(f"policy plugins: {e}", param_hint="--config") from None
+    summary = describe(scope, policy.rule_names)
+    if as_json:
+        console.print_json(json.dumps(summary))
+        return
+    console.print(f"[bold]scope[/bold] {config or '(default)'}: valid")
+    console.print(f"namespace {scope.namespace}, mode {scope.mode}")
+    for t in summary["targets"]:
+        console.print(
+            f"  {t['name']}: {', '.join(t['actions']) or '(nothing)'}"
+            f"  mode {t['mode']}  replicas {t['replicas']}"
+        )
+    console.print(f"rules: {', '.join(summary['rules']) or '(none)'}")
+    console.print(f"readable kinds: {', '.join(scope.read.kinds)}")
+
+
+@config_app.command("explain")
+def config_explain(
+    kind: str = typer.Argument(..., help="action kind, e.g. rollout-restart"),
+    target: str = typer.Argument(..., help="deployment name"),
+    mode: str = typer.Option(None, help="mode to assume (default: the scope's)", callback=_mode),
+    replicas: int = typer.Option(None, help="for scale-deployment"),
+    config: Path = CONFIG,
+) -> None:
+    """Say what the policy would decide for one action, and why."""
+    from .act import SUPPORTED
+    from .rules import Policy, explain
+
+    scope = scope_from(config)
+    policy = Policy.from_scope(scope)
+    out = explain(
+        policy,
+        kind,
+        target,
+        (mode or scope.mode),  # type: ignore[arg-type]
+        executable=SUPPORTED,
+        params={"replicas": replicas} if replicas is not None else {},
+    )
+    console.print_json(json.dumps(out))
+
+
+def describe(scope: Scope, rule_names: tuple[str, ...] = ()) -> dict[str, Any]:
+    from .act import SUPPORTED
+    from .scope import narrower
+
+    proposable = scope.proposable(SUPPORTED)
+    return {
+        "namespace": scope.namespace,
+        "mode": scope.mode,
+        "targets": [
+            {
+                "name": t.name,
+                "actions": [k for k in proposable if t.allows(k)],
+                "mode": narrower(scope.mode, t.mode),
+                "replicas": f"{t.replicas.min}..{t.replicas.max}",
+            }
+            for t in scope.targets
+        ],
+        "rules": list(rule_names),
+        "limits": scope.policy.limits.model_dump(),
+    }
+
+
+# ---- the service -------------------------------------------------------------------------
+
+
+def _budget(scope: Scope) -> Budget:
+    b = scope.budget
+    return Budget(
+        max_micros=usd(b.max_usd), max_tool_calls=b.max_tool_calls, max_wall_s=b.max_wall_seconds
+    )
+
+
 def build_service(
     chat,
     *,
-    mode: str,
-    namespace: str,
-    knowledge: str,
-    max_usd: str,
-    recovery_timeout: float,
+    scope: Scope,
     approval_token: str | None,
     signals=None,
     executor_factory=None,
+    policy=None,
 ):
-    """The service `serve` runs: in an acting mode every investigation gets an executor, a
-    recovery check on its own page, and (through the executor) a rollback."""
+    """The service `serve` runs. In an acting mode every investigation gets an executor, a
+    recovery check on its own page, and (through the executor) a rollback. One action history
+    is shared by all incidents, so cooldowns and the one-action-per-target lock see them all."""
     from .act import AlertRecoveryChecker, KubeExecutor, firing_pages
     from .api import Service
+    from .rules import ActionHistory, Policy
     from .tools import Signals
 
     signals = signals or Signals()
-    make_executor = executor_factory or (lambda: KubeExecutor(namespace=namespace))
+    policy = policy or Policy.from_scope(scope)
+    history = ActionHistory()
+    acting = scope.mode != "read-only"
+    make_executor = executor_factory or (
+        lambda: KubeExecutor(namespace=scope.namespace, scope=scope)
+    )
 
     def factory(events, approver, incident):
-        acting = mode != "read-only"
         return Investigator(
             chat,
-            read_tools(signals=signals, knowledge=knowledge, namespace=namespace),
-            budget=Budget(max_micros=usd(max_usd)),
-            mode=mode,  # type: ignore[arg-type]
+            read_tools(signals=signals, scope=scope),
+            budget=_budget(scope),
+            mode=scope.mode,
             events=events,
             approver=approver,
             executor=make_executor() if acting else None,
             recovery_check=AlertRecoveryChecker(
                 signals,
                 incident.alert,
-                timeout_seconds=recovery_timeout,
+                timeout_seconds=scope.recovery_timeout_seconds,
                 initial_firing=firing_pages(signals),
             )
             if acting
             else None,
+            scope=scope,
+            policy=policy,
+            history=history,
+            incident_id=incident.id,
         )
 
-    return Service(factory, approval_token=approval_token)
+    return Service(
+        factory,
+        approval_token=approval_token,
+        approval_timeout_s=scope.approval_timeout_seconds,
+        dedup_labels=scope.dedup_labels,
+    )

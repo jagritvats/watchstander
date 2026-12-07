@@ -7,7 +7,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: watchstander
-  namespace: {{ .Values.targetNamespace }}
+  namespace: {{ .Values.scope.namespace }}
 rules:
   # Read what an on-call engineer reads. No secrets.
   - apiGroups: [""]
@@ -22,17 +22,22 @@ rules:
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
     verbs: [get, list]
-  # Act: restart, roll back and scale, on the named deployments only.
+  {{- if ne .Values.scope.mode "read-only" }}
+  # Act: restart, roll back and scale, on the scope's targets only.
   - apiGroups: [apps]
     resources: [deployments, deployments/scale]
-    resourceNames: {{ toJson .Values.actionableDeployments }}
+    resourceNames:
+      {{- range .Values.scope.targets }}
+      - {{ .name | quote }}
+      {{- end }}
     verbs: [patch, update]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: watchstander
-  namespace: {{ .Values.targetNamespace }}
+  namespace: {{ .Values.scope.namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

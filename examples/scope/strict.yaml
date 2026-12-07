@@ -1,0 +1,46 @@
+# A cautious production setup: tier 1 runs on its own only for the stateless services, the ledger
+# is read-only, restarts of the payment path always ask a person, nothing changes during the
+# weekend freeze or the nightly batch window, and one custom Python rule is loaded.
+#   uv run watchstander config check --config examples/scope/strict.yaml
+version: 1
+namespace: shop
+mode: auto-tier1
+
+kinds:
+  set-config: {enabled: false}
+  rollback-deployment: {tier: 2}     # raising a tier is allowed; lowering one is refused
+
+targets:
+  - name: ledger-service
+    mode: read-only                   # the agent may diagnose and recommend, never act
+  - name: settlement-worker
+    mode: approve-all
+  - name: pricing-api
+  - name: redis-proxy
+    actions: [rollout-restart]
+  - name: postgres-proxy
+    actions: [rollout-restart]
+
+policy:
+  limits:
+    max_actions_per_incident: 2
+    cooldown_seconds: 900
+  freeze:
+    - days: [sat, sun]
+      reason: weekend change freeze
+    - start: "23:00"
+      end: "01:00"
+      timezone: Asia/Kolkata
+      then: needs-approval
+      reason: nightly settlement batch
+  rules:
+    - name: payment-path-restarts-ask
+      kinds: [rollout-restart]
+      targets: [settlement-worker, pricing-api]
+      then: needs-approval
+      reason: restarts on the payment path are a human's call
+  plugins:
+    - watchstander.contrib.rules:business_hours_only_for_wide_actions
+
+read:
+  kafka: false

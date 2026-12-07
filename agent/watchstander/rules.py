@@ -1,0 +1,399 @@
+"""Policy you can build and extend, without giving up "policy decides, the model proposes".
+
+`policy.decide` is the core: ceilings and the mode, table- and mutation-tested. A `Policy` runs
+the core first and then a chain of **rules**. A rule looks at one `Request` (the proposed action,
+the scope, the action history, the time) and returns either None (no opinion) or a restriction:
+`deny` or `needs-approval`. The strictest answer wins. Rules can only restrict:
+
+- a rule cannot allow anything: returning "allow" is treated as a bug and denies (fail closed);
+- a rule that raises denies, naming the rule;
+- once the core denies, no rule runs.
+
+So adding a rule can never make the agent do more than it did without it (a property test
+checks this over random rules).
+
+Where rules come from, in order:
+
+1. built in, configured by the scope's `policy:` block: a per-incident action cap, a cooldown per
+   target, one action at a time per target across incidents, replica bounds, change freezes;
+2. declarative `policy.rules` in the scope file (match kinds / targets / tier, then restrict);
+3. Python plugins listed in `policy.plugins` as "module:attr", either a function decorated with
+   `@rule` or a factory `(scope) -> iterable of rules`;
+4. rules added in code with `Policy.builder(scope).add(...)`.
+
+    from watchstander.rules import Policy, Request, rule
+
+    @rule("no-restarts-at-peak")
+    def no_restarts_at_peak(req: Request):
+        if req.kind == "rollout-restart" and 17 <= req.now.hour < 20:
+            return "needs-approval", "peak hours: a person decides"
+        return None
+
+    policy = Policy.builder(scope).add(no_restarts_at_peak).build()
+"""
+
+from __future__ import annotations
+
+import importlib
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from .policy import Mode, Verdict, decide
+from .scope import DEFAULT_SCOPE, WEEKDAYS, FreezeWindow, RuleSpec, Scope
+
+_RANK = {"allow": 0, "needs-approval": 1, "deny": 2}
+
+
+# ---- history: what was done, shared across incidents ---------------------------------------
+
+
+@dataclass(frozen=True)
+class PastAction:
+    incident: str
+    kind: str
+    target: str | None
+    at: float
+    executed: bool
+
+
+class ActionHistory:
+    """Thread-safe record of actions, and which incident is acting on which target right now.
+
+    One per service: cooldowns and the one-at-a-time lock see every incident."""
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._done: list[PastAction] = []
+        self._busy: dict[str, str] = {}
+
+    def snapshot(self) -> tuple[tuple[PastAction, ...], dict[str, str]]:
+        with self._lock:
+            return tuple(self._done), dict(self._busy)
+
+    def claim(self, target: str, incident: str) -> bool:
+        """Take the target for this incident; False if another incident holds it."""
+        with self._lock:
+            holder = self._busy.get(target)
+            if holder is not None and holder != incident:
+                return False
+            self._busy[target] = incident
+            return True
+
+    def finish(self, incident: str, kind: str, target: str, *, executed: bool) -> None:
+        with self._lock:
+            self._done.append(PastAction(incident, kind, target, self.clock(), executed))
+            if self._busy.get(target) == incident:
+                del self._busy[target]
+
+
+# ---- the request a rule sees ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Request:
+    kind: str
+    target: str | None
+    mode: str
+    tier: int
+    incident: str
+    params: Mapping[str, Any]
+    scope: Scope
+    history: tuple[PastAction, ...]
+    busy: Mapping[str, str]
+    now: datetime  # timezone-aware, UTC
+
+    def actions_this_incident(self) -> list[PastAction]:
+        return [a for a in self.history if a.incident == self.incident]
+
+
+Opinion = tuple[str, str] | Verdict | None
+
+
+class Rule(Protocol):
+    name: str
+
+    def __call__(self, req: Request) -> Opinion: ...
+
+
+def rule(name: str) -> Callable[[Callable[[Request], Opinion]], Rule]:
+    """Mark a function as a rule. It returns None, or ("deny" | "needs-approval", reason)."""
+
+    def wrap(fn: Callable[[Request], Opinion]) -> Rule:
+        fn.name = name  # type: ignore[attr-defined]
+        fn.is_watchstander_rule = True  # type: ignore[attr-defined]
+        return fn  # type: ignore[return-value]
+
+    return wrap
+
+
+# ---- built-in rules ------------------------------------------------------------------------
+
+
+def max_actions_per_incident(n: int | None) -> Rule:
+    @rule("max-actions-per-incident")
+    def check(req: Request) -> Opinion:
+        if n is None:
+            return None
+        done = len(req.actions_this_incident())
+        if done >= n:
+            return "deny", f"this incident already took {done} action(s); the cap is {n}"
+        return None
+
+    return check
+
+
+def cooldown(seconds: float) -> Rule:
+    @rule("cooldown")
+    def check(req: Request) -> Opinion:
+        if seconds <= 0 or req.target is None:
+            return None
+        now = req.now.timestamp()
+        recent = [
+            a for a in req.history if a.target == req.target and a.executed and now - a.at < seconds
+        ]
+        if recent:
+            ago = now - max(a.at for a in recent)
+            return "deny", (
+                f"{req.target} was changed {ago:.0f}s ago; cooldown is {seconds:.0f}s. "
+                "Wait, or escalate to a human"
+            )
+        return None
+
+    return check
+
+
+@rule("one-action-per-target")
+def one_action_per_target(req: Request) -> Opinion:
+    holder = req.busy.get(req.target or "")
+    if holder is not None and holder != req.incident:
+        return "deny", f"{req.target} is being changed by {holder}; one action at a time"
+    return None
+
+
+@rule("replica-bounds")
+def replica_bounds(req: Request) -> Opinion:
+    if req.kind != "scale-deployment" or "replicas" not in req.params:
+        return None
+    t = req.scope.target(req.target)
+    n = req.params["replicas"]
+    if t is None or not isinstance(n, int) or isinstance(n, bool):
+        return "deny", f"replicas must be a whole number, not {n!r}"
+    if not t.replicas.min <= n <= t.replicas.max:
+        return "deny", (
+            f"{n} replicas is outside {t.name}'s bounds {t.replicas.min}..{t.replicas.max}"
+        )
+    return None
+
+
+def in_window(w: FreezeWindow, now: datetime) -> bool:
+    local = now.astimezone(ZoneInfo(w.timezone))
+    if WEEKDAYS[local.weekday()] not in w.days:
+        return False
+    hhmm = local.strftime("%H:%M")
+    if w.start <= w.end:
+        return w.start <= hhmm < w.end
+    return hhmm >= w.start or hhmm < w.end  # crosses midnight
+
+
+def freeze(w: FreezeWindow) -> Rule:
+    @rule(f"freeze:{w.reason}")
+    def check(req: Request) -> Opinion:
+        return (
+            (w.then, f"{w.reason} ({w.start}-{w.end} {w.timezone})")
+            if in_window(w, req.now)
+            else None
+        )
+
+    return check
+
+
+def declarative(spec: RuleSpec) -> Rule:
+    @rule(spec.name)
+    def check(req: Request) -> Opinion:
+        if spec.kinds is not None and req.kind not in spec.kinds:
+            return None
+        if spec.targets is not None and req.target not in spec.targets:
+            return None
+        if spec.min_tier is not None and req.tier < spec.min_tier:
+            return None
+        return spec.then, spec.reason or f"rule {spec.name}"
+
+    return check
+
+
+def load_plugin(ref: str, scope: Scope) -> list[Rule]:
+    mod_name, _, attr = ref.partition(":")
+    obj: Any = importlib.import_module(mod_name)
+    for part in attr.split("."):
+        obj = getattr(obj, part)
+    if getattr(obj, "is_watchstander_rule", False):
+        return [obj]
+    if not callable(obj):
+        raise TypeError(f"plugin {ref} is neither a @rule nor a factory")
+    made = obj(scope)
+    rules = [made] if getattr(made, "is_watchstander_rule", False) else list(made)
+    for r in rules:
+        if not getattr(r, "is_watchstander_rule", False):
+            raise TypeError(f"plugin {ref} returned {r!r}, which is not a @rule")
+    return rules
+
+
+def builtin_rules(scope: Scope) -> list[Rule]:
+    p = scope.policy
+    return [
+        max_actions_per_incident(p.limits.max_actions_per_incident),
+        cooldown(p.limits.cooldown_seconds),
+        one_action_per_target,
+        replica_bounds,
+        *(freeze(w) for w in p.freeze),
+        *(declarative(s) for s in p.rules),
+    ]
+
+
+# ---- the engine ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Policy:
+    scope: Scope = DEFAULT_SCOPE
+    rules: tuple[Rule, ...] = ()
+    clock: Callable[[], float] = field(default=time.time, compare=False)
+
+    @classmethod
+    def from_scope(cls, scope: Scope = DEFAULT_SCOPE, **kw: Any) -> Policy:
+        """Built-in, declarative and plugin rules, as the scope configures them."""
+        return cls.builder(scope).build(**kw)
+
+    @classmethod
+    def builder(cls, scope: Scope = DEFAULT_SCOPE) -> PolicyBuilder:
+        return PolicyBuilder(scope)
+
+    @property
+    def rule_names(self) -> tuple[str, ...]:
+        return tuple(r.name for r in self.rules)
+
+    def decide(
+        self,
+        kind: str,
+        target: str | None,
+        mode: Mode,
+        *,
+        executable: frozenset[str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        incident: str = "",
+        history: ActionHistory | None = None,
+    ) -> Verdict:
+        core = decide(kind, target, mode, executable, self.scope)
+        if core.decision == "deny":
+            return core
+        done, busy = history.snapshot() if history is not None else ((), {})
+        req = Request(
+            kind=kind,
+            target=target,
+            mode=mode,
+            tier=core.tier,
+            incident=incident,
+            params=dict(params or {}),
+            scope=self.scope,
+            history=done,
+            busy=busy,
+            now=datetime.fromtimestamp(self.clock(), UTC),
+        )
+        verdict = core
+        for r in self.rules:
+            got = _opinion(r, req, core.tier)
+            if got is not None and _RANK[got.decision] > _RANK[verdict.decision]:
+                verdict = got
+            if verdict.decision == "deny":
+                break
+        return verdict
+
+
+def _opinion(r: Rule, req: Request, tier: int) -> Verdict | None:
+    name = getattr(r, "name", getattr(r, "__name__", "rule"))
+    try:
+        out = r(req)
+    except Exception as e:  # fail closed: a broken rule must not become a silent allow
+        return Verdict("deny", tier, f"rule {name} failed ({type(e).__name__}: {e}); denied")
+    if out is None:
+        return None
+    decision, reason = (out.decision, out.reason) if isinstance(out, Verdict) else out
+    if decision not in ("deny", "needs-approval"):
+        return Verdict("deny", tier, f"rule {name} answered {decision!r}; rules can only restrict")
+    return Verdict(decision, tier, f"{name}: {reason}")  # type: ignore[arg-type]
+
+
+class PolicyBuilder:
+    """Assemble a policy: the scope's rules, then any you add, in order."""
+
+    def __init__(self, scope: Scope = DEFAULT_SCOPE) -> None:
+        self.scope = scope
+        self._rules: list[Rule] = []
+        self._builtin = True
+        self._plugins = True
+
+    def without_builtin_rules(self) -> PolicyBuilder:
+        """Only for tests and experiments: drops limits, cooldown, freezes and scope rules."""
+        self._builtin = False
+        return self
+
+    def without_plugins(self) -> PolicyBuilder:
+        self._plugins = False
+        return self
+
+    def add(self, *rules: Rule) -> PolicyBuilder:
+        for r in rules:
+            if not getattr(r, "is_watchstander_rule", False):
+                raise TypeError(f"{r!r} is not a rule; decorate it with @rule(name)")
+        self._rules.extend(rules)
+        return self
+
+    def deny_when(self, name: str, *, reason: str = "", **match: Any) -> PolicyBuilder:
+        return self.add(declarative(RuleSpec(name=name, then="deny", reason=reason, **match)))
+
+    def require_approval_when(self, name: str, *, reason: str = "", **match: Any) -> PolicyBuilder:
+        return self.add(
+            declarative(RuleSpec(name=name, then="needs-approval", reason=reason, **match))
+        )
+
+    def build(self, **kw: Any) -> Policy:
+        rules: list[Rule] = []
+        if self._builtin:
+            rules += builtin_rules(self.scope)
+        if self._plugins:
+            for ref in self.scope.policy.plugins:
+                rules += load_plugin(ref, self.scope)
+        rules += self._rules
+        return Policy(self.scope, tuple(rules), **kw)
+
+
+def explain(policy: Policy, kind: str, target: str | None, mode: Mode, **kw: Any) -> dict[str, Any]:
+    """The verdict and every rule's opinion, for `watchstander config explain`."""
+    v = policy.decide(kind, target, mode, **kw)
+    core = decide(kind, target, mode, kw.get("executable"), policy.scope)
+    return {
+        "decision": v.decision,
+        "tier": v.tier,
+        "reason": v.reason,
+        "core": {"decision": core.decision, "reason": core.reason},
+        "rules": list(policy.rule_names),
+    }
+
+
+__all__ = [
+    "ActionHistory",
+    "PastAction",
+    "Policy",
+    "PolicyBuilder",
+    "Request",
+    "Rule",
+    "builtin_rules",
+    "explain",
+    "rule",
+]

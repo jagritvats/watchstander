@@ -1,6 +1,7 @@
 """`watchstander serve` as deployed: recovery is wired, approvals need a token, and the chart's
 RBAC lets the agent change exactly what the policy lets it change."""
 
+import textwrap
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,7 @@ from watchstander.api import Incident
 from watchstander.cli import app, build_service
 from watchstander.events import EventLog
 from watchstander.llm.base import ScriptedModel
+from watchstander.scope import parse_scope
 from watchstander.tools.signals import Signals
 
 CHART = Path(__file__).resolve().parents[2] / "deploy" / "helm" / "watchstander"
@@ -31,13 +33,17 @@ def _signals(firing: list[str]) -> Signals:
 
 def _investigator(mode: str):
     ex = KubeExecutor(context="ctx", namespace="payments", run=lambda cmd: (0, "", ""))
+    scope = parse_scope(
+        {
+            "namespace": "payments",
+            "mode": mode,
+            "recovery_timeout_seconds": 42,
+            "read": {"knowledge": []},
+        }
+    )
     svc = build_service(
         ScriptedModel([]),
-        mode=mode,
-        namespace="payments",
-        knowledge="",
-        max_usd="1.00",
-        recovery_timeout=42,
+        scope=scope,
         approval_token="t",
         signals=_signals(["OrderApiErrors", "SettlementLagGrowing"]),
         executor_factory=lambda: ex,
@@ -74,9 +80,19 @@ def test_serve_will_not_act_with_unauthenticated_approvals(monkeypatch):
     assert out.exit_code != 0 and "need a token" in out.output
 
 
-def test_chart_rbac_targets_equal_the_policy_targets():
+def test_investigations_share_one_history_and_know_their_incident():
+    svc, inv, _ = _investigator("auto-tier1")
+    inc2 = Incident("inc-2", "SettlementLagGrowing", {}, EventLog())
+    inv2 = svc.factory(inc2.events, lambda p: True, inc2)
+    assert inv.history is inv2.history
+    assert (inv.incident_id, inv2.incident_id) == ("inc-1", "inc-2")
+    assert inv.scope.namespace == "payments" and "namespace payments" in inv.system
+
+
+def test_chart_scope_is_valid_and_its_targets_are_the_policy_targets():
     values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-    assert set(values["actionableDeployments"]) == set(policy.TARGETS)
+    scope = parse_scope(values["scope"], source="values.yaml scope")
+    assert set(scope.target_names) == set(policy.TARGETS)
 
 
 def test_a_symptom_still_pending_at_the_page_is_not_a_new_page_later():
@@ -105,3 +121,37 @@ def test_a_symptom_still_pending_at_the_page_is_not_a_new_page_later():
         signals, "OrderApiErrors", initial_firing=known, sleep=lambda s: None
     )
     assert check(None) is True  # the page cleared; OrderApiSlow is the same incident
+
+
+def test_config_check_and_explain(tmp_path):
+    f = tmp_path / "scope.yaml"
+    f.write_text(
+        textwrap.dedent(
+            """            namespace: payments
+            mode: auto-tier1
+            targets:
+              - name: api
+                actions: [rollout-restart, scale-deployment]
+                replicas: {min: 2, max: 4}
+            policy:
+              limits: {max_actions_per_incident: 2, cooldown_seconds: 300}
+            """
+        ),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    out = runner.invoke(app, ["config", "check", "--config", str(f), "--json"])
+    assert out.exit_code == 0, out.output
+    assert '"rollout-restart"' in out.output and "max-actions-per-incident" in out.output
+    args = ["config", "explain", "scale-deployment", "api", "--replicas", "9", "--config", str(f)]
+    out = runner.invoke(app, args)
+    assert out.exit_code == 0 and '"deny"' in out.output and "outside" in out.output
+    out = runner.invoke(app, ["config", "explain", "rollout-restart", "api", "--config", str(f)])
+    assert '"allow"' in out.output
+
+
+def test_config_check_names_the_bad_setting(tmp_path):
+    f = tmp_path / "bad.yaml"
+    f.write_text("kinds:\n  purge-topic: {enabled: true}\n", encoding="utf-8")
+    out = CliRunner().invoke(app, ["config", "check", "--config", str(f)])
+    assert out.exit_code != 0 and "tier-3 kinds cannot be enabled" in out.output
