@@ -3,15 +3,20 @@
 POST /alerts                       Alertmanager webhook; each firing page opens an incident
 GET  /incidents                    list incidents
 GET  /incidents/{id}               one incident: diagnosis, proposals, timeline
-POST /approvals/{id}               {"approve": true|false} answers a pending approval
+POST /approvals/{id}               {"approve": true|false, "approver": "name"} answers one
 GET  /                             a small page listing incidents and pending approvals
 
 An investigation runs in a worker thread. When the policy says an action needs a human, the
 thread blocks on a pending approval until someone answers or the timeout passes (= declined).
+
+With an approval token set, answering needs `Authorization: Bearer <token>`; without one anyone
+who reaches the port can approve, so `watchstander serve` refuses to act without a token unless
+told otherwise. Who answered is recorded on the proposal and in the timeline.
 """
 
 from __future__ import annotations
 
+import hmac
 import html
 import itertools
 import threading
@@ -19,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -35,6 +40,7 @@ class PendingApproval:
     proposal: Proposal
     done: threading.Event = field(default_factory=threading.Event)
     approved: bool = False
+    approved_by: str | None = None
 
 
 @dataclass
@@ -50,6 +56,7 @@ class Incident:
 
 class Answer(BaseModel):
     approve: bool
+    approver: str | None = None
 
 
 class AlertmanagerAlert(BaseModel):
@@ -62,14 +69,27 @@ class AlertmanagerWebhook(BaseModel):
     alerts: list[AlertmanagerAlert]
 
 
-#: Builds an investigator for one incident, given its event log and an approver callback.
-Factory = Callable[[EventLog, Callable[[Proposal], bool]], Investigator]
+#: Builds an investigator for one incident, given its event log, an approver callback and the
+#: incident itself (its alert names the page the recovery check watches).
+Factory = Callable[[EventLog, Callable[[Proposal], bool], Incident], Investigator]
+
+#: Alerts are one incident when these labels agree (alertname always counts).
+DEDUP_LABELS = ("service", "namespace")
 
 
 class Service:
-    def __init__(self, factory: Factory, *, approval_timeout_s: float = 600) -> None:
+    def __init__(
+        self,
+        factory: Factory,
+        *,
+        approval_timeout_s: float = 600,
+        approval_token: str | None = None,
+        dedup_labels: tuple[str, ...] = DEDUP_LABELS,
+    ) -> None:
         self.factory = factory
         self.approval_timeout_s = approval_timeout_s
+        self.approval_token = approval_token or None
+        self.dedup_labels = dedup_labels
         self.incidents: dict[str, Incident] = {}
         self.approvals: dict[str, PendingApproval] = {}
         self._ids = itertools.count(1)
@@ -77,9 +97,13 @@ class Service:
         self.threads: list[threading.Thread] = []
 
     def open(self, alert: str, labels: dict[str, str]) -> Incident | None:
+        key = self._key(alert, labels)
         with self._lock:
             for inc in self.incidents.values():  # one investigation per alert at a time
-                if inc.alert == alert and inc.status not in ("closed", "failed"):
+                if self._key(inc.alert, inc.labels) == key and inc.status not in (
+                    "closed",
+                    "failed",
+                ):
                     return None
             inc = Incident(f"inc-{next(self._ids)}", alert, labels, EventLog())
             self.incidents[inc.id] = inc
@@ -88,6 +112,9 @@ class Service:
         t.start()
         return inc
 
+    def _key(self, alert: str, labels: dict[str, str]) -> tuple[str, ...]:
+        return (alert, *(labels.get(k, "") for k in self.dedup_labels))
+
     def _investigate(self, inc: Incident) -> None:
         def approver(p: Proposal) -> bool:
             pending = PendingApproval(f"{inc.id}-a{len(self.approvals) + 1}", inc.id, p)
@@ -95,21 +122,33 @@ class Service:
             inc.status = "awaiting-approval"
             pending.done.wait(self.approval_timeout_s)
             inc.status = "investigating"
+            p.approved_by = pending.approved_by
             return pending.approved
 
         try:
-            inc.result = self.factory(inc.events, approver).run(inc.alert, inc.labels)
+            inc.result = self.factory(inc.events, approver, inc).run(inc.alert, inc.labels)
             inc.status = "closed"
         except Exception as e:
             inc.error, inc.status = f"{type(e).__name__}: {e}", "failed"
 
-    def answer(self, approval_id: str, approve: bool) -> PendingApproval:
+    def authorized(self, authorization: str | None) -> bool:
+        if self.approval_token is None:
+            return True
+        scheme, _, given = (authorization or "").partition(" ")
+        return scheme.lower() == "bearer" and hmac.compare_digest(
+            given.strip().encode(), self.approval_token.encode()
+        )
+
+    def answer(self, approval_id: str, approve: bool, by: str | None = None) -> PendingApproval:
         pending = self.approvals.get(approval_id)
         if pending is None:
             raise KeyError(approval_id)
         if pending.done.is_set():
             raise ValueError("already answered or timed out")
         pending.approved = approve
+        pending.approved_by = (by or "").strip()[:80] or (
+            "token-holder" if self.approval_token else "anonymous"
+        )
         pending.done.set()
         return pending
 
@@ -140,14 +179,18 @@ def create_app(service: Service) -> FastAPI:
         return {**_summary(inc), "timeline": inc.events.events}
 
     @app.post("/approvals/{approval_id}")
-    def approve(approval_id: str, answer: Answer) -> dict[str, Any]:
+    def approve(
+        approval_id: str, answer: Answer, authorization: str | None = Header(None)
+    ) -> dict[str, Any]:
+        if not service.authorized(authorization):
+            raise HTTPException(401, "approval token missing or wrong")
         try:
-            p = service.answer(approval_id, answer.approve)
+            p = service.answer(approval_id, answer.approve, answer.approver)
         except KeyError:
             raise HTTPException(404, "no such approval") from None
         except ValueError as e:
             raise HTTPException(409, str(e)) from None
-        return {"id": p.id, "approved": p.approved}
+        return {"id": p.id, "approved": p.approved, "approved_by": p.approved_by}
 
     @app.get("/", response_class=HTMLResponse)
     def page() -> str:
@@ -159,6 +202,8 @@ def create_app(service: Service) -> FastAPI:
         pending = "".join(
             f"<li><b>{html.escape(p.proposal.kind)}</b> on {html.escape(str(p.proposal.target))}"
             f" (tier {p.proposal.tier}): {html.escape(p.proposal.reason)} "
+            f"<small>evidence {html.escape(', '.join(p.proposal.evidence_ids))}; "
+            f"incident {html.escape(p.incident_id)}</small> "
             f"<button onclick=\"answer('{p.id}', true)\">approve</button> "
             f"<button onclick=\"answer('{p.id}', false)\">decline</button></li>"
             for p in service.approvals.values()
@@ -194,6 +239,17 @@ _PAGE = """<!doctype html><meta charset="utf-8"><title>watchstander</title>
 td,th{{padding:.3rem .6rem;text-align:left}}</style>
 <h1>watchstander</h1><h2>Waiting for you</h2><ul>{pending}</ul>
 <h2>Incidents</h2><table><tr><th>id</th><th>alert</th><th>status</th><th>diagnosis</th></tr>{rows}</table>
-<script>async function answer(id, ok){{await fetch('/approvals/'+id,{{method:'POST',
-headers:{{'content-type':'application/json'}},body:JSON.stringify({{approve:ok}})}});location.reload()}}</script>
+<script>async function answer(id, ok){{
+const token = () => sessionStorage.getItem('ws-token') || '';
+const send = () => fetch('/approvals/'+id,{{method:'POST',
+headers:{{'content-type':'application/json',authorization:'Bearer '+token()}},
+body:JSON.stringify({{approve:ok,approver:sessionStorage.getItem('ws-name')||null}})}});
+let r = await send();
+if (r.status === 401) {{
+  sessionStorage.setItem('ws-token', prompt('Approval token') || '');
+  sessionStorage.setItem('ws-name', prompt('Your name (recorded with the answer)') || '');
+  r = await send();
+}}
+if (!r.ok) alert('not recorded: ' + r.status);
+location.reload()}}</script>
 """

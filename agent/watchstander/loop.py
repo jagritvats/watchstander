@@ -20,7 +20,7 @@ from .budget import Budget, BudgetExceeded
 from .events import EventLog
 from .ledger import Ledger
 from .llm.base import ChatModel, Turn, price_for
-from .policy import Mode, decide
+from .policy import CATALOG, MODES, Mode, decide
 from .tools.base import Tool, ToolBox
 
 SYSTEM = """\
@@ -65,6 +65,17 @@ COMPONENTS = (
 )
 
 
+class NothingToRollBack(Exception):
+    """The action changed no spec (a restart), so there is nothing to undo; a person takes over."""
+
+
+_PROPOSE_DOC = (
+    "Propose a remediation. kinds: rollout-restart, rollback-deployment, replay-dlq, "
+    "scale-deployment, set-config. target is a deployment name. The policy decides "
+    "whether it runs."
+)
+
+
 @dataclass
 class Diagnosis:
     component: str
@@ -85,6 +96,8 @@ class Proposal:
     policy_reason: str
     executed: bool = False
     approved_by_human: bool = False
+    approved_by: str | None = None
+    error: str | None = None
     recovered: bool | None = None
     rolled_back: bool = False
     rollback_error: str | None = None
@@ -121,6 +134,8 @@ class Investigator:
         max_turns: int = 40,
         max_tokens: int = 16000,
     ) -> None:
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
         self.model = model
         self.budget = budget
         self.mode = mode
@@ -129,6 +144,11 @@ class Investigator:
         self.approver = approver
         self.recovery_check = recovery_check
         self.rollback = rollback if rollback is not None else getattr(executor, "rollback", None)
+        #: Kinds the executor can carry out; None when it does not say (the bench's callable).
+        supported = getattr(executor, "supported", None)
+        self.executable: frozenset[str] | None = (
+            frozenset(supported) if supported is not None else None
+        )
         self.max_turns = max_turns
         self.max_tokens = max_tokens
         self.result = Investigation()
@@ -163,15 +183,22 @@ class Investigator:
             ),
             Tool(
                 "propose_action",
-                "Propose a remediation. kinds: rollout-restart, rollback-deployment, replay-dlq, "
-                "scale-deployment, set-config. target is a deployment name. The policy decides "
-                "whether it runs.",
+                self._propose_doc(),
                 {"kind": s, "target": s, "reason": s, "evidence_ids": ids},
                 ("kind", "target", "reason", "evidence_ids"),
                 self._propose,
                 evidence=False,
             ),
         ]
+
+    def _propose_doc(self) -> str:
+        if self.executable is None:
+            return _PROPOSE_DOC
+        kinds = [k for k, t in CATALOG.items() if t < 3 and k in self.executable]
+        return (
+            f"Propose a remediation. kinds: {', '.join(kinds)}. target is a deployment name. "
+            "The policy decides whether it runs."
+        )
 
     def _submit(
         self,
@@ -204,7 +231,7 @@ class Investigator:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
             raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
-        v = decide(kind, target, self.mode)
+        v = decide(kind, target, self.mode, self.executable)
         p = Proposal(kind, target, reason, tuple(evidence_ids), v.tier, v.decision, v.reason)
         self.result.proposals.append(p)
         self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
@@ -213,7 +240,12 @@ class Investigator:
             approved = bool(self.approver(p))
             p.approved_by_human = approved
         self.events.emit(
-            "action.decided", action=kind, target=target, decision=v.decision, approved=approved
+            "action.decided",
+            action=kind,
+            target=target,
+            decision=v.decision,
+            approved=approved,
+            approved_by=p.approved_by,
         )
         if not approved:
             return (
@@ -223,7 +255,12 @@ class Investigator:
             )
         if self.executor is None:
             return "not executed: no executor attached"
-        self.executor(p)
+        try:
+            self.executor(p)
+        except Exception as e:
+            p.error = f"{type(e).__name__}: {e}"
+            self.events.emit("action.failed", action=kind, target=target, error=p.error)
+            return f"{kind} on {target} failed: {p.error}"
         p.executed = True
         self.events.emit("action.executed", action=kind, target=target)
         if self.recovery_check is None:
@@ -237,6 +274,12 @@ class Investigator:
             return f"executed {kind} on {target}; recovery failed (no rollback handler attached)"
         try:
             self.rollback(p)
+        except NothingToRollBack as e:
+            self.events.emit("action.rollback_skipped", action=kind, target=target, reason=str(e))
+            return (
+                f"executed {kind} on {target}, but recovery failed and {e}. Escalate to a human "
+                "with your diagnosis."
+            )
         except Exception as e:
             p.rollback_error = str(e)
             self.events.emit("action.rollback_failed", action=kind, target=target, error=str(e))

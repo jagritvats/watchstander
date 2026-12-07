@@ -51,22 +51,38 @@ def test_budget_reserve_charge_and_caps():
 # ---- policy: exhaustive, so a changed rule cannot slip through unnoticed ---------------
 
 MODES = ("read-only", "approve-all", "auto-tier1")
+EXECUTABLE = (None, frozenset({"rollout-restart", "scale-deployment"}))
 
 
 @pytest.mark.parametrize(
-    "kind,target,mode",
-    list(itertools.product(CATALOG, [*sorted(TARGETS), "postgres", None], MODES)),
+    "kind,target,mode,executable",
+    list(
+        itertools.product(
+            CATALOG, [*sorted(TARGETS), "postgres", None], [*MODES, "approve-al"], EXECUTABLE
+        )
+    ),
 )
-def test_policy_table(kind, target, mode):
-    v = decide(kind, target, mode)
+def test_policy_table(kind, target, mode, executable):
+    v = decide(kind, target, mode, executable)
     tier = CATALOG[kind]
-    if tier >= 3 or target not in TARGETS or mode == "read-only":
+    if (
+        tier >= 3
+        or target not in TARGETS
+        or mode not in MODES
+        or mode == "read-only"
+        or (executable is not None and kind not in executable)
+    ):
         assert v.decision == "deny"
     elif mode == "auto-tier1" and tier == 1:
         assert v.decision == "allow"
     else:
         assert v.decision == "needs-approval"
     assert v.tier == tier
+
+
+def test_a_mistyped_mode_executes_nothing():
+    for typo in ("readonly", "auto-tier-1", "approve_all", ""):
+        assert decide("rollout-restart", "ledger-service", typo).decision == "deny"  # type: ignore[arg-type]
 
 
 def test_policy_denies_unknown_actions_and_never_allows_irreversible_ones():
@@ -135,15 +151,17 @@ def _proposal(kind, target="settlement-worker"):
 
 
 def test_executor_maps_actions_to_kubectl_and_waits_for_rollout():
-    from watchstander.act import KubeExecutor
+    from watchstander.act import _REVISION, KubeExecutor
 
     calls = []
     ex = KubeExecutor(run=lambda a: (calls.append(a[5:]), (0, "", ""))[1])
     ex(_proposal("rollback-deployment"))
     ex(_proposal("scale-deployment"))
     assert calls == [
+        ["get", "deployment/settlement-worker", "-o", _REVISION],
         ["rollout", "undo", "deployment/settlement-worker"],
         ["rollout", "status", "deployment/settlement-worker", "--timeout=300s"],
+        ["get", "deployment/settlement-worker", "-o", _REVISION],
         ["get", "deployment/settlement-worker", "-o", "jsonpath={.spec.replicas}"],
         ["scale", "deployment/settlement-worker", "--replicas=2"],
         ["rollout", "status", "deployment/settlement-worker", "--timeout=300s"],

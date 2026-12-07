@@ -48,8 +48,8 @@ def script():
     ]
 
 
-def service(executed, timeout=5.0):
-    def factory(events, approver):
+def service(executed, timeout=5.0, **kw):
+    def factory(events, approver, incident):
         return Investigator(
             ScriptedModel(script()),
             TOOLS,
@@ -60,12 +60,17 @@ def service(executed, timeout=5.0):
             approver=approver,
         )
 
-    return Service(factory, approval_timeout_s=timeout)
+    return Service(factory, approval_timeout_s=timeout, **kw)
 
 
-def page(alertname="SettlementLagGrowing", status="firing", severity="page"):
+def page(alertname="SettlementLagGrowing", status="firing", severity="page", **labels):
     return {
-        "alerts": [{"status": status, "labels": {"alertname": alertname, "severity": severity}}]
+        "alerts": [
+            {
+                "status": status,
+                "labels": {"alertname": alertname, "severity": severity, **labels},
+            }
+        ]
     }
 
 
@@ -115,3 +120,46 @@ def test_resolved_or_non_paging_alerts_and_duplicates_are_ignored():
     assert client.post("/alerts", json=page()).json()["opened"] == []  # still investigating
     assert client.post("/approvals/nope", json={"approve": True}).status_code == 404
     assert client.get("/incidents/nope").status_code == 404
+
+
+def test_with_a_token_answers_need_it_and_who_answered_is_recorded():
+    executed = []
+    svc = service(executed, approval_token="s3cret")
+    client = TestClient(create_app(svc))
+    client.post("/alerts", json=page())
+    assert wait_for(lambda: svc.approvals)
+    approval_id = next(iter(svc.approvals))
+    url = f"/approvals/{approval_id}"
+    assert client.post(url, json={"approve": True}).status_code == 401
+    wrong = {"authorization": "Bearer nope"}
+    assert client.post(url, json={"approve": True}, headers=wrong).status_code == 401
+    assert executed == []  # nothing was recorded by the refused answers
+    ok = client.post(
+        url,
+        json={"approve": True, "approver": "jagrit"},
+        headers={"authorization": "Bearer s3cret"},
+    )
+    assert ok.status_code == 200 and ok.json()["approved_by"] == "jagrit"
+    assert wait_for(lambda: svc.incidents["inc-1"].status == "closed")
+    proposal = svc.incidents["inc-1"].result.proposals[0]
+    assert proposal.executed and proposal.approved_by == "jagrit"
+    decided = svc.incidents["inc-1"].events.of_kind("action.decided")
+    assert decided[0]["approved_by"] == "jagrit"
+
+
+def test_without_a_token_the_answer_is_recorded_as_anonymous():
+    svc = service([])
+    client = TestClient(create_app(svc))
+    client.post("/alerts", json=page())
+    assert wait_for(lambda: svc.approvals)
+    approval_id = next(iter(svc.approvals))
+    body = client.post(f"/approvals/{approval_id}", json={"approve": False}).json()
+    assert body["approved_by"] == "anonymous"
+
+
+def test_the_same_alert_on_another_service_is_its_own_incident():
+    svc = service([], timeout=2)
+    client = TestClient(create_app(svc))
+    assert client.post("/alerts", json=page(service="ledger")).json()["opened"] == ["inc-1"]
+    assert client.post("/alerts", json=page(service="ledger")).json()["opened"] == []
+    assert client.post("/alerts", json=page(service="worker")).json()["opened"] == ["inc-2"]

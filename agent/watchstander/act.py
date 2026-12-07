@@ -2,6 +2,10 @@
 
 It re-checks the catalog itself (defence in depth: a bug that skipped `policy.decide` still
 cannot purge a topic from here), and supports exactly the tier 1-2 kinds that have a kubectl form.
+
+Undo is exact: a rollback goes back to the revision recorded before the action, and refuses if
+anyone else rolled the deployment out in between. A restart changes no spec, so it has nothing to
+undo; `NothingToRollBack` says so and a person takes over.
 """
 
 from __future__ import annotations
@@ -10,12 +14,15 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .loop import Proposal
+from .loop import NothingToRollBack, Proposal
 from .policy import CATALOG, TARGETS
 from .tools.kube import Runner, _default_context, _run, kubectl_base, name_ok
 from .tools.signals import Signals
 
 MAX_REPLICAS = 6
+#: The kinds this executor can carry out. The policy denies the rest, so no one approves them.
+SUPPORTED = frozenset({"rollout-restart", "rollback-deployment", "scale-deployment"})
+_REVISION = r"jsonpath={.metadata.annotations.deployment\.kubernetes\.io/revision}"
 
 
 @dataclass
@@ -25,42 +32,70 @@ class KubeExecutor:
     run: Runner = field(default=_run)
     #: For scale-deployment, the replica count to set (the agent proposes; a human approves).
     replicas: int = 2
+    supported: frozenset[str] = SUPPORTED
     _previous_replicas: dict[str, int] = field(default_factory=dict, repr=False)
+    #: target -> (revision before the rollback, revision it produced)
+    _revisions: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
+
+    def _guard(self, p: Proposal, what: str) -> str:
+        if CATALOG.get(p.kind, 99) >= 3 or p.target is None or p.target not in TARGETS:
+            raise PermissionError(f"refusing {what}{p.kind} on {p.target}")
+        return f"deployment/{name_ok(p.target)}"
 
     def __call__(self, p: Proposal) -> None:
-        if CATALOG.get(p.kind, 99) >= 3 or p.target is None or p.target not in TARGETS:
-            raise PermissionError(f"refusing {p.kind} on {p.target}")
-        dep = f"deployment/{name_ok(p.target)}"
+        dep = self._guard(p, "")
         if p.kind == "rollout-restart":
             self._k("rollout", "restart", dep)
         elif p.kind == "rollback-deployment":
+            before = self._revision(dep)
             self._k("rollout", "undo", dep)
+            self._k("rollout", "status", dep, "--timeout=300s")
+            after = self._revision(dep)
+            if before and after:
+                self._revisions[p.target] = (before, after)  # type: ignore[index]
+            return
         elif p.kind == "scale-deployment":
             try:
                 prev = int(self._k_out("get", dep, "-o", "jsonpath={.spec.replicas}"))
             except (RuntimeError, ValueError):
                 prev = None
             if prev is not None and prev >= 0:
-                self._previous_replicas[p.target] = prev
+                self._previous_replicas[p.target] = prev  # type: ignore[index]
             self._k("scale", dep, f"--replicas={max(0, min(self.replicas, MAX_REPLICAS))}")
         else:
             raise NotImplementedError(f"no executor for {p.kind}")
         self._k("rollout", "status", dep, "--timeout=300s")
 
     def rollback(self, p: Proposal) -> None:
-        if CATALOG.get(p.kind, 99) >= 3 or p.target is None or p.target not in TARGETS:
-            raise PermissionError(f"refusing rollback of {p.kind} on {p.target}")
-        dep = f"deployment/{name_ok(p.target)}"
-        if p.kind in {"rollback-deployment", "rollout-restart"}:
-            self._k("rollout", "undo", dep)
+        dep = self._guard(p, "rollback of ")
+        if p.kind == "rollout-restart":
+            raise NothingToRollBack(f"a restart of {p.target} changed no spec; nothing to undo")
+        if p.kind == "rollback-deployment":
+            recorded = self._revisions.get(p.target)  # type: ignore[arg-type]
+            if recorded is None:
+                raise RuntimeError(f"no revision recorded for {p.target}; not guessing")
+            before, after = recorded
+            now = self._revision(dep)
+            if now != after:
+                raise RuntimeError(
+                    f"{p.target} is at revision {now or '?'}, not {after}: it was rolled out "
+                    "again after the agent acted, so the agent leaves it alone"
+                )
+            self._k("rollout", "undo", dep, f"--to-revision={before}")
         elif p.kind == "scale-deployment":
-            prev = self._previous_replicas.get(p.target)
+            prev = self._previous_replicas.get(p.target)  # type: ignore[arg-type]
             if prev is None:
                 raise RuntimeError(f"no previous replica count recorded for {p.target}")
             self._k("scale", dep, f"--replicas={prev}")
         else:
             raise NotImplementedError(f"no rollback for {p.kind}")
         self._k("rollout", "status", dep, "--timeout=300s")
+
+    def _revision(self, dep: str) -> str:
+        try:
+            return self._k_out("get", dep, "-o", _REVISION)
+        except RuntimeError:
+            return ""
 
     def _k(self, *args: str) -> None:
         self._k_out(*args)
@@ -70,6 +105,19 @@ class KubeExecutor:
         if rc != 0:
             raise RuntimeError(err.strip() or f"kubectl exited {rc}")
         return out.strip()
+
+
+def firing_pages(signals: Signals) -> frozenset[str]:
+    """Page alerts firing right now; recovery checks treat these as already known."""
+    try:
+        alerts = signals._get(f"{signals.prometheus}/api/v1/alerts", {})["data"]["alerts"]
+    except Exception:
+        return frozenset()
+    return frozenset(
+        a.get("labels", {}).get("alertname", "")
+        for a in alerts
+        if a.get("state") == "firing" and a.get("labels", {}).get("severity") == "page"
+    ) - {""}
 
 
 @dataclass
