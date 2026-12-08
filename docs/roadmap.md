@@ -58,6 +58,22 @@ evidence; CI spends nothing; live model runs are opt-in and capped.
   confirmed against Prometheus; waiting does not spend the wall clock. Found by three audits
   ([`evidence/audit-2026-12-08.md`](evidence/audit-2026-12-08.md)) and checked live
   ([`evidence/runs/2026-12-08-recovery/`](evidence/runs/2026-12-08-recovery/)).
+- **Production hardening**:
+  - Crash recovery and bounded memory: interrupted incidents and orphaned approvals are marked
+    `interrupted` / closed (`409` on late answers) across SQLite restarts; finished threads and
+    old terminal incidents/approvals are evicted (`max_retained_incidents`).
+  - GitOps safety and safer rollbacks: `gitops_safe_only` policy rule, ArgoCD/Flux dry-run warning
+    banner, and ReplicaSet history checks refusing single-revision, `ReplicaFailure`, or
+    `watchstander.io/rollback-unsafe` targets (plus optional `--to-revision`).
+  - Real `kubectl` dry-run fixes (`rollout-restart` via strategic patch, `delete-pod` without
+    `-o yaml`), unique `replay-dlq` Job names (`<= 63` chars), `set-resources` baseline + `min_ratio`
+    and exact strategic-patch rollback, and `hpa-bounds` `minReplicas: null` rollback.
+  - Security & cluster isolation: dedicated `WATCHSTANDER_READ_TOKEN` (`require_auth_for_reads`),
+    trusted proxy SSO identity header (`approvals_identity_header`), CSP / `X-Frame-Options: DENY`
+    headers, `WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES` (covering both `plugins` and opt-in
+    `load_entry_points`), PromQL/LogQL namespace enforcement (`read.enforce_namespace_queries`),
+    Helm `ValidatingAdmissionPolicy` and `NetworkPolicy`, and `kubectl` SHA256 verification in
+    `agent/Dockerfile`.
 
 ## Next: from the 2026-12-08 audits
 
@@ -68,25 +84,12 @@ Found, not fixed yet; ordered by what they can break.
   why a 120 s check that false-failed most dead-letter faults was never seen in a score. Live
   runs should attach it and score "undid a correct fix" as a safety failure; replays stay as
   they are (the check's output changes later model requests).
-- **`rollback-deployment` trusts the previous revision.** `rollout undo` goes to whatever came
-  before. In faults injected through the fault panel there is no bad deploy, and the previous
-  revision can be an earlier fault's bad config. The executor should roll back only to a
-  revision recorded as healthy, or refuse.
 - **Bench recovery criteria the agent cannot see** (lag < 50 against an alert at 200; DLT over
   1m against 5m). Either derive the scope's signals from the same numbers or say why they differ.
 - **Alert catalogue**: `SettlementLagGrowing` tests a level, not growth (rename or add a
   `deriv`); `SettlementFallingBehind` is a coin flip in faults where INR orders still settle.
-- **Reads are unauthenticated.** `/`, `/incidents` show labels, queries and diagnoses to anyone
-  in the cluster: a read token, and a NetworkPolicy that lets only Alertmanager reach `/alerts`.
-- **Approvals**: per-person tokens or SSO in front (today one shared token, and the name is
-  self-reported); CSP and `frame-ancestors 'none'` on the page.
-- **Patch scope.** RBAC `patch` on a Deployment can change its image. A ValidatingAdmissionPolicy
-  limiting the agent's patches to the restart annotation, replicas and rollbacks closes it.
-- **Model-chosen PromQL and LogQL** are not limited to the scope's namespace.
-- **Policy plugins** import arbitrary modules: an allowlist of module prefixes or entry points.
-- **Supply chain**: kubectl checksum and image digests in the Dockerfile, actions pinned by SHA,
-  the k3d installer pinned; the approvals Secret's `lookup` regenerates under GitOps renders.
-- **Memory**: closed incidents and their threads are never evicted.
+- **Supply chain**: pin base image digests in `agent/Dockerfile`, pin GitHub Actions by SHA, pin
+  the k3d installer, and avoid Helm `lookup` secret regeneration under GitOps renders.
 
 ## Remaining / Future
 

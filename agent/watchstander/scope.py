@@ -103,8 +103,9 @@ class Replicas(_Strict):
 
 
 class ResourceBounds(_Strict):
-    """Upper ratio for set-resources relative to the container's current limit."""
+    """Ratio bounds for set-resources relative to the container's current limit."""
 
+    min_ratio: float = Field(0.5, gt=0.0, le=1.0)
     max_ratio: float = Field(2.0, gt=1.0, le=RESOURCE_RATIO_CEILING)
 
 
@@ -256,6 +257,12 @@ class FreezeWindow(_Strict):
             raise ValueError(f"unknown timezone {v!r}") from e
         return v
 
+    @model_validator(mode="after")
+    def _non_empty_window(self) -> FreezeWindow:
+        if self.start == self.end:
+            raise ValueError(f"freeze start and end cannot be equal ({self.start!r})")
+        return self
+
 
 class RuleSpec(_Strict):
     """A declarative rule: when every given condition matches, restrict the action."""
@@ -283,7 +290,8 @@ class PolicySettings(_Strict):
     #: They run inside the agent: list only code you trust.
     plugins: tuple[str, ...] = ()
     #: Auto-discover installed packages exposing the `watchstander.rules` entry-point group.
-    load_entry_points: bool = True
+    #: Off by default (explicit opt-in so ambient packages cannot inject rules unexpectedly).
+    load_entry_points: bool = False
 
     @field_validator("plugins")
     @classmethod
@@ -300,6 +308,8 @@ class ReadSettings(_Strict):
     #: Kafka admin tools (kubectl exec into the broker). None: the WATCHSTANDER_KAFKA_TOOLS env.
     kafka: bool | None = None
     knowledge: tuple[str, ...] = ("runbooks",)
+    #: Reject PromQL / LogQL queries that explicitly filter a namespace outside all_namespaces.
+    enforce_namespace_queries: bool = False
 
     @field_validator("kinds")
     @classmethod
@@ -413,17 +423,25 @@ class Scope(_Strict):
     system: SystemSettings = SystemSettings()
     budget: Budget = Budget()
     dry_run_first: bool = False
+    #: Refuse spec-mutating actions that fight GitOps self-heal (ArgoCD/Flux).
+    gitops_safe_only: bool = False
     rbac_check_on_startup: bool = False
     on_rbac_mismatch: RbacMismatchPolicy = "refuse"
     state_db: str | None = None
     draft_inbox_dir: str | None = None
     notifications: NotificationSettings = NotificationSettings()
+    #: Require bearer token on GET /, /incidents*, /approvals* (healthz stays open).
+    require_auth_for_reads: bool = False
+    #: Trusted reverse-proxy header (e.g. X-Forwarded-Email) for approver identity.
+    approvals_identity_header: str | None = None
     #: The floor: how long to wait for recovery when nothing shows progress.
     recovery_timeout_seconds: float = Field(120, gt=0)
     recovery: RecoverySettings = RecoverySettings()
     approval_timeout_seconds: float = Field(600, gt=0)
     #: Incidents investigated at once; more are refused (each has its own model budget).
     max_open_incidents: int = Field(5, ge=1)
+    #: Terminal incidents kept in memory before oldest are evicted (SQLite keeps all).
+    max_retained_incidents: int = Field(200, ge=1)
     #: Alerts are one incident when these labels agree (alertname always counts).
     dedup_labels: tuple[str, ...] = ("service", "namespace")
 
@@ -456,14 +474,25 @@ class Scope(_Strict):
     def all_namespaces(self) -> tuple[str, ...]:
         return self.namespaces if self.namespaces is not None else (self.namespace,)
 
+    @property
+    def default_namespace(self) -> str:
+        return self.all_namespaces[0]
+
     @model_validator(mode="after")
     def _targets_in_namespaces(self) -> Scope:
         allowed = set(self.all_namespaces)
+        seen: set[tuple[str, str]] = set()
         for t in self.targets:
-            if t.namespace is not None and t.namespace not in allowed:
+            eff_ns = t.namespace or self.default_namespace
+            if eff_ns not in allowed:
                 raise ValueError(
-                    f"target {t.label} namespace {t.namespace!r} is not in {sorted(allowed)}"
+                    f"target {t.label} namespace {eff_ns!r} is not in {sorted(allowed)}"
                 )
+            if t.name is not None:
+                key = (eff_ns, t.name)
+                if key in seen:
+                    raise ValueError(f"targets listed twice: {t.name} (in {eff_ns})")
+                seen.add(key)
         return self
 
     @field_validator("kinds")
@@ -507,23 +536,40 @@ class Scope(_Strict):
         *,
         namespace: str | None = None,
         labels: Mapping[str, str] | None = None,
+        kind: WorkloadKind | None = None,
     ) -> Target | None:
         if name is None:
             return None
-        for t in self.targets:
-            if t.name != name:
-                continue
-            if namespace is not None and (t.namespace or self.namespace) != namespace:
-                continue
-            return t
+        named = [
+            t
+            for t in self.targets
+            if t.name == name
+            and (kind is None or t.kind == kind)
+            and (namespace is None or (t.namespace or self.default_namespace) == namespace)
+        ]
+        if len(named) == 1:
+            return named[0]
+        if len(named) > 1:
+            # Ambiguous across namespaces when caller omitted namespace: fail closed.
+            return None
         if labels:
-            for t in self.targets:
-                if t.selector is None:
-                    continue
-                if namespace is not None and (t.namespace or self.namespace) != namespace:
-                    continue
-                if t.selector.matches(labels):
-                    return t
+            matched = [
+                t
+                for t in self.targets
+                if t.selector is not None
+                and (kind is None or t.kind == kind)
+                and (namespace is None or (t.namespace or self.default_namespace) == namespace)
+                and t.selector.matches(labels)
+            ]
+            if len(matched) == 1:
+                return matched[0]
+            if len(matched) > 1:
+                # Overlapping selectors: pick the strictest mode (fail safe, never widen).
+                rank = {m: i for i, m in enumerate(MODES)}
+                return min(
+                    matched,
+                    key=lambda t: rank[narrower(self.mode, t.mode)],
+                )
         return None
 
     @property

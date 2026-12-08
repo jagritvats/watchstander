@@ -12,6 +12,7 @@ harness adds is structure the model cannot skip:
 
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -246,6 +247,11 @@ class Investigator:
         params = {"kind": s, "target": s, "reason": s, "evidence_ids": ids}
         if not self._legacy_spec():
             kinds = set(self.scope.proposable(self.executable))
+            if "rollback-deployment" in kinds:
+                params["to_revision"] = {
+                    "type": "integer",
+                    "description": "rollback-deployment only: specific target revision (optional)",
+                }
             if "scale-deployment" in kinds:
                 params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
             if "delete-pod" in kinds:
@@ -330,6 +336,7 @@ class Investigator:
         value: str | None = None,
         min_replicas: int | None = None,
         max_replicas: int | None = None,
+        to_revision: int | None = None,
         namespace: str | None = None,
     ) -> str:
         unknown = self.result.ledger.unknown(evidence_ids)
@@ -346,14 +353,26 @@ class Investigator:
             "value": value,
             "min_replicas": min_replicas,
             "max_replicas": max_replicas,
+            "to_revision": to_revision,
             "namespace": namespace,
         }
         params: dict[str, Any] = {k: val for k, val in extra.items() if val is not None}
-        live_labels = None
-        if self.scope.has_selectors and self.scope.target(target, namespace=namespace) is None:
+
+        def _resolve_live_labels() -> dict[str, str] | None:
+            if not (
+                self.scope.has_selectors and self.scope.target(target, namespace=namespace) is None
+            ):
+                return None
             resolver = getattr(self.executor, "resolve_labels", None)
-            if callable(resolver):
-                live_labels = resolver(target, namespace)
+            if not callable(resolver):
+                return None
+            found = resolver(target, namespace)
+            if found is None:
+                with contextlib.suppress(TypeError):
+                    found = resolver(target, namespace, kind="StatefulSet")
+            return found
+
+        live_labels = _resolve_live_labels()
         v = self.policy.decide(
             kind,
             target,
@@ -364,6 +383,12 @@ class Investigator:
             history=self.history,
             namespace=namespace,
             labels=live_labels,
+        )
+        resolved_t = self.scope.target(target, namespace=namespace, labels=live_labels)
+        eff_ns = (
+            namespace
+            or (resolved_t.namespace if resolved_t is not None and resolved_t.namespace else None)
+            or (self.scope.default_namespace if len(self.scope.all_namespaces) > 1 else "")
         )
         p = Proposal(kind, target, reason, tuple(evidence_ids), v.tier, v.decision, v.reason)
         p.params = params
@@ -399,7 +424,8 @@ class Investigator:
             dry_fn = getattr(self.executor, "dry_run", None)
             if self.scope.dry_run_first and callable(dry_fn):
                 try:
-                    dry = dry_fn(p)
+                    with self.budget.paused():
+                        dry = dry_fn(p)
                 except Exception as e:
                     p.error = f"dry-run failed: {type(e).__name__}: {e}"
                     self.events.emit(
@@ -432,13 +458,7 @@ class Investigator:
                 # minutes may have passed: another incident may have acted on the target, a
                 # cooldown or the per-incident cap may now apply. A yes approves this action
                 # under the rules as they stand now, not as they stood when it was asked.
-                if (
-                    self.scope.has_selectors
-                    and self.scope.target(target, namespace=namespace) is None
-                ):
-                    resolver = getattr(self.executor, "resolve_labels", None)
-                    if callable(resolver):
-                        live_labels = resolver(target, namespace)
+                live_labels = _resolve_live_labels()
                 again = self.policy.decide(
                     kind,
                     target,
@@ -457,7 +477,7 @@ class Investigator:
             "action.decided",
             action=kind,
             target=target,
-            decision=v.decision,
+            decision=p.decision,
             approved=approved,
             approved_by=p.approved_by,
         )
@@ -471,15 +491,34 @@ class Investigator:
             )
         if self.executor is None:
             return "not executed: no executor attached"
-        if not self.history.claim(target, self.incident_id):
+        if not self.history.claim(target, self.incident_id, namespace=eff_ns):
             p.policy_reason = f"{target} is being changed by another incident"
             self.events.emit("action.failed", action=kind, target=target, error=p.policy_reason)
             return f"not executed: {p.policy_reason}; one action at a time"
+        # Re-check policy after acquiring target claim to close TOCTOU cooldown/cap races.
+        post_claim = self.policy.decide(
+            kind,
+            target,
+            self.mode,
+            executable=self.executable,
+            params=params,
+            incident=self.incident_id,
+            history=self.history,
+            namespace=namespace,
+            labels=live_labels,
+        )
+        if post_claim.decision == "deny":
+            self.history.release(target, self.incident_id, namespace=eff_ns)
+            p.decision, p.policy_reason = "deny", post_claim.reason
+            self.events.emit("action.failed", action=kind, target=target, error=post_claim.reason)
+            return f"not executed: {post_claim.reason}"
         try:
             with self.budget.paused():
                 return self._execute(p)
         finally:
-            self.history.finish(self.incident_id, kind, target, executed=p.executed)
+            self.history.finish(
+                self.incident_id, kind, target, executed=p.executed, namespace=eff_ns
+            )
 
     def _execute(self, p: Proposal) -> str:
         kind, target = p.kind, p.target

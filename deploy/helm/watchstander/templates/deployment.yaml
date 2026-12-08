@@ -47,6 +47,13 @@ spec:
                   name: {{ .Values.alerts.tokenSecret }}
                   key: token
             {{- end }}
+            {{- if .Values.readAuth.tokenSecret }}
+            - name: WATCHSTANDER_READ_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.readAuth.tokenSecret }}
+                  key: token
+            {{- end }}
           {{- if .Values.model.apiKeySecret }}
           envFrom:
             - secretRef:

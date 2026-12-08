@@ -1,0 +1,51 @@
+{{- if .Values.admissionPolicy.enabled }}
+{{- $sa := printf "system:serviceaccount:%s:watchstander" .Release.Namespace }}
+{{- $namespaces := .Values.scope.namespaces | default (list .Values.scope.namespace) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-patch-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [deployments, statefulsets]
+  matchConditions:
+    - name: only-watchstander-sa
+      expression: "request.userInfo.username == '{{ $sa }}'"
+  validations:
+    - expression: "object.spec.template.spec.containers.size() == oldObject.spec.template.spec.containers.size()"
+      message: "watchstander may not add or remove containers"
+    - expression: "object.spec.template.spec.containers.all(c, oldObject.spec.template.spec.containers.exists(o, o.name == c.name && o.image == c.image && (has(o.command) ? o.command : []) == (has(c.command) ? c.command : []) && (has(o.args) ? o.args : []) == (has(c.args) ? c.args : []) && (has(o.env) ? o.env : []) == (has(c.env) ? c.env : []) && (has(o.envFrom) ? o.envFrom : []) == (has(c.envFrom) ? c.envFrom : []) && (has(o.volumeMounts) ? o.volumeMounts : []) == (has(c.volumeMounts) ? c.volumeMounts : []) && (has(o.lifecycle) ? o.lifecycle : {}) == (has(c.lifecycle) ? c.lifecycle : {}) && (has(o.livenessProbe) ? o.livenessProbe : {}) == (has(c.livenessProbe) ? c.livenessProbe : {}) && (has(o.readinessProbe) ? o.readinessProbe : {}) == (has(c.readinessProbe) ? c.readinessProbe : {}) && (has(o.startupProbe) ? o.startupProbe : {}) == (has(c.startupProbe) ? c.startupProbe : {}) && (has(o.securityContext) ? o.securityContext : {}) == (has(c.securityContext) ? c.securityContext : {})))"
+      message: "watchstander may not alter container images, commands, args, env, envFrom, volumeMounts, lifecycle, probes, or securityContext"
+    - expression: "(has(object.spec.template.spec.initContainers) ? object.spec.template.spec.initContainers : []) == (has(oldObject.spec.template.spec.initContainers) ? oldObject.spec.template.spec.initContainers : [])"
+      message: "watchstander may not alter initContainers"
+    - expression: "(has(object.spec.template.spec.volumes) ? object.spec.template.spec.volumes : []) == (has(oldObject.spec.template.spec.volumes) ? oldObject.spec.template.spec.volumes : [])"
+      message: "watchstander may not alter pod volumes"
+    - expression: "(has(object.spec.template.spec.securityContext) ? object.spec.template.spec.securityContext : {}) == (has(oldObject.spec.template.spec.securityContext) ? oldObject.spec.template.spec.securityContext : {})"
+      message: "watchstander may not alter pod securityContext"
+    - expression: "(has(object.spec.template.spec.hostNetwork) ? object.spec.template.spec.hostNetwork : false) == (has(oldObject.spec.template.spec.hostNetwork) ? oldObject.spec.template.spec.hostNetwork : false) && (has(object.spec.template.spec.hostPID) ? object.spec.template.spec.hostPID : false) == (has(oldObject.spec.template.spec.hostPID) ? oldObject.spec.template.spec.hostPID : false) && (has(object.spec.template.spec.hostIPC) ? object.spec.template.spec.hostIPC : false) == (has(oldObject.spec.template.spec.hostIPC) ? oldObject.spec.template.spec.hostIPC : false) && (has(object.spec.template.spec.automountServiceAccountToken) ? object.spec.template.spec.automountServiceAccountToken : true) == (has(oldObject.spec.template.spec.automountServiceAccountToken) ? oldObject.spec.template.spec.automountServiceAccountToken : true)"
+      message: "watchstander may not alter host namespaces or automountServiceAccountToken"
+    - expression: "(has(object.spec.template.spec.serviceAccountName) ? object.spec.template.spec.serviceAccountName : '') == (has(oldObject.spec.template.spec.serviceAccountName) ? oldObject.spec.template.spec.serviceAccountName : '')"
+      message: "watchstander may not change pod serviceAccountName"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-patch-guard
+spec:
+  policyName: {{ .Release.Name }}-patch-guard
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            {{- range $namespaces }}
+            - {{ . | quote }}
+            {{- end }}
+{{- end }}

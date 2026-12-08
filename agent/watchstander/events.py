@@ -6,6 +6,7 @@ guess what an event means.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from collections.abc import Callable
@@ -32,6 +33,7 @@ Kind = Literal[
     "action.rollback_failed",
     "action.rollback_skipped",
     "budget.exhausted",
+    "incident.interrupted",
     "incident.closed",
 ]
 
@@ -57,7 +59,9 @@ class EventLog:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, default=str) + "\n")
         if self.on_event is not None:
-            self.on_event(event)
+            # Best-effort listener must never abort rollback or incident completion.
+            with contextlib.suppress(Exception):
+                self.on_event(event)
         return event
 
     def of_kind(self, kind: Kind) -> list[dict[str, Any]]:

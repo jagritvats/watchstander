@@ -10,9 +10,13 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+ && curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256" \
+ && echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c - \
+ && rm -f /tmp/kubectl.sha256 \
  && chmod 0755 /usr/local/bin/kubectl \
  && pip install --no-cache-dir "uv==${UV_VERSION}" \
- && groupadd --system --gid 10001 app \n && useradd --system --uid 10001 --gid app --home /app app
+ && groupadd --system --gid 10001 app \
+ && useradd --system --uid 10001 --gid app --home /app app
 
 WORKDIR /app
 # Workspace metadata first (every member's pyproject is needed to resolve the lock), then code.

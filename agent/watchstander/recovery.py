@@ -88,6 +88,7 @@ class ProgressRecoveryChecker:
         the approval wait belong to the incident, not to the action; and the signal's value now
         is the baseline the action is judged against."""
         del p
+        self.pre_action_value = None
         alerts = self._read_alerts()
         if alerts is not None:
             self.initial_firing = self.initial_firing | alerts[2]
@@ -95,6 +96,7 @@ class ProgressRecoveryChecker:
 
     def __call__(self, p: Any = None) -> RecoveryResult:
         del p
+        self.samples.clear()
         s = self.settings
         spec = self.spec
         start = self.clock()

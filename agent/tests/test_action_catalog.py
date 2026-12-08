@@ -153,13 +153,18 @@ def test_set_resources_enforces_ratio_and_rolls_back_to_recorded_limits():
     ex = KubeExecutor(context="ctx", namespace="shop", scope=scope, run=fake_run)
     with pytest.raises(PermissionError, match=r"exceeds 2\.0x"):
         ex(_prop("set-resources", "ledger-service", memory="2Gi"))
+    with pytest.raises(PermissionError, match=r"below 0\.5x"):
+        ex(_prop("set-resources", "ledger-service", memory="128Mi"))
 
     p = _prop("set-resources", "ledger-service", memory="1Gi", cpu="1000m")
     ex(p)
     assert any("--limits=cpu=1000m,memory=1Gi" in c for c in calls)
     calls.clear()
     ex.rollback(p)
-    assert any("--limits=cpu=500m,memory=512Mi" in c for c in calls)
+    patch_call = next(c for c in calls if "patch" in c and "--type=strategic" in c)
+    patch_body = json.loads(patch_call[patch_call.index("-p") + 1])
+    restored = patch_body["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]
+    assert restored == {"memory": "512Mi", "cpu": "500m"}
 
     with pytest.raises(ScopeError):
         parse_scope({"targets": [{"name": "api", "resources": {"max_ratio": 10.0}}]})
@@ -243,19 +248,19 @@ def test_replay_dlq_is_tier2_runs_via_job_and_has_no_auto_rollback():
         scope=scope,
         run=lambda c: (
             calls.append(c),
-            (0, "kind: Job\nmetadata:\n  name: settlement-worker-dlq-replay-1\n", ""),
+            (0, "kind: Job\nmetadata:\n  name: settlement-worker-dlq-job\n", ""),
         )[1],
     )
     p = _prop("replay-dlq", "settlement-worker")
     dry = ex.dry_run(p)
-    assert "create job settlement-worker-dlq-replay-1" in dry.command
+    assert "create job settlement-worker-dlq-" in dry.command
     assert "+kind: Job" in dry.diff
+    calls.clear()
     ex(p)
-    assert any(
-        c[-5:-2] == ["create", "job", "settlement-worker-dlq-replay-1"] or "create" in c
-        for c in calls
-    )
-    assert any("wait" in c and "job/settlement-worker-dlq-replay-1" in c for c in calls)
+    create_call = next(c for c in calls if "create" in c and "job" in c)
+    job_name = create_call[create_call.index("job") + 1]
+    assert job_name.startswith("settlement-worker-dlq-") and len(job_name) <= 63
+    assert any("wait" in c and f"job/{job_name}" in c for c in calls)
     with pytest.raises(NothingToRollBack):
         ex.rollback(p)
 

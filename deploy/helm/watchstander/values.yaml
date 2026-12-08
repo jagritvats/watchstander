@@ -27,6 +27,11 @@ alerts:
   # (receivers[].webhook_configs[].http_config.authorization.credentials).
   tokenSecret: ""
 
+readAuth:
+  # Optional Secret (key "token") protecting GET /, /incidents* and /approvals*.
+  # Alternatively set scope.require_auth_for_reads: true to reuse approvals.tokenSecret.
+  tokenSecret: ""
+
 # What the agent may look at and change: the scope file (docs/scope.md), rendered into a
 # ConfigMap. The same targets become the RBAC Role's resourceNames, so the policy and the cluster
 # cannot disagree; in read-only mode the Role grants no write verbs at all.
@@ -99,3 +104,13 @@ persistence:
   size: 1Gi
   mountPath: /var/lib/watchstander
   storageClassName: ""
+
+admissionPolicy:
+  # Kubernetes 1.30+ ValidatingAdmissionPolicy restricting the watchstander ServiceAccount's
+  # Deployment/StatefulSet patches so container images, args, env, and securityContext cannot change.
+  enabled: false
+
+networkPolicy:
+  # Restricts ingress to :8090 to the namespaces listed below (plus kubelet health probes).
+  enabled: false
+  allowedIngressNamespaces: [observability]

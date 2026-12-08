@@ -57,6 +57,18 @@ CATALOG: dict[str, int] = {
     "delete-pod-data": 3,
 }
 
+#: Kinds that change workload/config specs (may conflict with GitOps self-heal like ArgoCD/Flux).
+SPEC_MUTATING = frozenset(
+    {
+        "rollback-deployment",
+        "scale-deployment",
+        "pause-traffic",
+        "set-resources",
+        "set-config",
+        "hpa-bounds",
+    }
+)
+
 #: The default scope's targets (the shop demo). A scope file replaces this list.
 TARGETS = frozenset(
     {

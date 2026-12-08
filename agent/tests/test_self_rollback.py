@@ -425,7 +425,10 @@ def test_a_slow_rollout_is_applied_still_converging_and_can_be_undone():
     p = _make_proposal("rollback-deployment")
     with pytest.raises(StillConverging, match="rollout not finished"):
         ex(p)
-    assert ex._revisions["settlement-worker"] == ("5", "6")  # recorded despite the slow rollout
+    assert ex._revisions[("shop", "settlement-worker")] == (
+        "5",
+        "6",
+    )  # recorded despite the slow rollout
 
 
 def test_the_loop_treats_a_converging_action_as_executed_and_checks_recovery():

@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS action_history (
     incident TEXT NOT NULL,
     kind TEXT NOT NULL,
     target TEXT,
+    namespace TEXT NOT NULL DEFAULT '',
     at REAL NOT NULL,
     executed INTEGER NOT NULL
 );
@@ -59,6 +60,14 @@ class StateStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(action_history)").fetchall()
+            }
+            if "namespace" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE action_history ADD COLUMN namespace TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -68,7 +77,8 @@ class StateStore:
     def save_incident(self, inc: Incident) -> None:
         r = inc.result
         diag = r.diagnosis.__dict__ if r and r.diagnosis else None
-        proposals = [p.__dict__ for p in r.proposals] if r else []
+        proposals = [dict(p.__dict__) for p in list(r.proposals)] if r else []
+        events_copy = list(inc.events.events)
         cost = r.cost_micros if r else 0
         with self._lock:
             self._conn.execute(
@@ -89,12 +99,12 @@ class StateStore:
                 (
                     inc.id,
                     inc.alert,
-                    json.dumps(inc.labels),
+                    json.dumps(dict(inc.labels)),
                     inc.status,
                     json.dumps(diag, default=list) if diag is not None else None,
                     json.dumps(proposals, default=list),
                     inc.error,
-                    json.dumps(inc.events.events, default=str),
+                    json.dumps(events_copy, default=str),
                     cost,
                     time.time(),
                 ),
@@ -167,22 +177,31 @@ class StateStore:
     def record_action(self, action: PastAction) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO action_history (incident, kind, target, at, executed) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (action.incident, action.kind, action.target, action.at, int(action.executed)),
+                "INSERT INTO action_history (incident, kind, target, namespace, at, executed) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    action.incident,
+                    action.kind,
+                    action.target,
+                    action.namespace,
+                    action.at,
+                    int(action.executed),
+                ),
             )
             self._conn.commit()
 
     def load_history(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT incident, kind, target, at, executed FROM action_history ORDER BY seq ASC"
+                "SELECT incident, kind, target, namespace, at, executed "
+                "FROM action_history ORDER BY seq ASC"
             ).fetchall()
         return [
             {
                 "incident": row["incident"],
                 "kind": row["kind"],
                 "target": row["target"],
+                "namespace": row["namespace"],
                 "at": float(row["at"]),
                 "executed": bool(row["executed"]),
             }

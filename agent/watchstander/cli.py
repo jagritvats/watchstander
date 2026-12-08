@@ -166,6 +166,9 @@ def serve(
     approval_token_env: str = typer.Option(
         "WATCHSTANDER_APPROVAL_TOKEN", help="env var holding the bearer token for approvals"
     ),
+    read_token_env: str = typer.Option(
+        "WATCHSTANDER_READ_TOKEN", help="optional env var holding a bearer token for read endpoints"
+    ),
     allow_anonymous_approvals: bool = typer.Option(
         False, help="let anyone who reaches the port approve (local experiments only)"
     ),
@@ -204,6 +207,7 @@ def serve(
         chat,
         scope=scope,
         approval_token=token or None,
+        read_token=os.environ.get(read_token_env) or None,
         alerts_token=os.environ.get(alerts_token_env) or None,
     )
     uvicorn.run(create_app(service), host=host, port=port)
@@ -343,6 +347,7 @@ def build_service(
     *,
     scope: Scope,
     approval_token: str | None,
+    read_token: str | None = None,
     signals=None,
     executor_factory=None,
     policy=None,
@@ -431,13 +436,21 @@ def build_service(
     return Service(
         factory,
         approval_token=approval_token,
+        read_token=read_token,
+        require_auth_for_reads=scope.require_auth_for_reads,
+        identity_header=scope.approvals_identity_header,
         approval_timeout_s=scope.approval_timeout_seconds,
         dedup_labels=scope.dedup_labels,
         store=store,
         notifier=notifier,
         draft_inbox_dir=scope.draft_inbox_dir,
         image_tags_fn=tags_fn,
-        verify=prometheus_verifier(fetch_alerts, scope.dedup_labels) if verify_alerts else None,
+        verify=prometheus_verifier(
+            fetch_alerts, scope.dedup_labels, allowed_namespaces=scope.all_namespaces
+        )
+        if verify_alerts
+        else None,
         alerts_token=alerts_token,
         max_open_incidents=scope.max_open_incidents,
+        max_retained_incidents=scope.max_retained_incidents,
     )

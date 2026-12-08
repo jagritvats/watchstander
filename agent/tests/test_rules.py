@@ -434,7 +434,14 @@ ENGINE_MUTANTS = [
     ("and a.executed", "and True"),
     ("if holder is not None and holder != req.incident:", "if False:"),
     ("if not t.replicas.min <= n <= t.replicas.max:", "if not n <= t.replicas.max:"),
-    ("return w.start <= hhmm < w.end", "return w.start <= hhmm <= w.end"),
+    (
+        "return today in w.days and w.start <= hhmm < w.end",
+        "return today in w.days and w.start <= hhmm <= w.end",
+    ),
+    (
+        "yesterday in w.days and hhmm < w.end",
+        "today in w.days and hhmm < w.end",
+    ),
     ("if spec.targets is not None and req.target not in spec.targets:", "if False:"),
 ]
 
@@ -521,6 +528,9 @@ def _engine_behaves(mod) -> bool:
         )
         w = FreezeWindow(start="09:00", end="10:00")
         checks.append(mod.in_window(w, datetime.fromtimestamp(MONDAY_10_UTC, UTC)) is False)
+        overnight = FreezeWindow(days=("fri",), start="22:00", end="06:00")
+        sat_02 = datetime(2026, 4, 18, 2, 0, tzinfo=UTC)  # Saturday 02:00 UTC after Friday freeze
+        checks.append(mod.in_window(overnight, sat_02) is True)
         s = parse_scope(
             {
                 **_raw(SCOPE),

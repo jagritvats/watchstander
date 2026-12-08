@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,16 @@ def read_tools(
         else {}
     )
     kinds = {"kinds": scope.read.kinds} if scope is not None else {}
-    tools = [*(signals or Signals()).tools(), *(kube or Kube(**ns, **nss, **kinds)).tools()]
+    enforce_ns = scope is not None and scope.read.enforce_namespace_queries
+    if signals is not None:
+        sig = (
+            dataclasses.replace(signals, allowed_namespaces=scope.all_namespaces)
+            if enforce_ns
+            else signals
+        )
+    else:
+        sig = Signals(allowed_namespaces=scope.all_namespaces if enforce_ns else None)
+    tools = [*sig.tools(), *(kube or Kube(**ns, **nss, **kinds)).tools()]
     # The Kafka tools need `kubectl exec` into the broker. The in-cluster agent's RBAC grants no
     # exec (it would allow any command in the broker), so its image turns them off; consumer lag
     # and offsets still reach it through Prometheus (Strimzi's kafka-exporter).

@@ -254,6 +254,7 @@ def test_entry_point_policy_plugins_are_discovered_and_restrict_only(monkeypatch
 
     class FakeEP:
         name = "acme-guard"
+        value = "watchstander.contrib.rules:acme_guard"
 
         def load(self):
             return ep_rule
@@ -263,13 +264,19 @@ def test_entry_point_policy_plugins_are_discovered_and_restrict_only(monkeypatch
         "entry_points",
         lambda *, group="": [FakeEP()] if group == "watchstander.rules" else [],
     )
-    scope = parse_scope({"mode": "auto-tier1"})
-    pol = Policy.from_scope(scope)
+    # Entry points are opt-in by default (load_entry_points defaults to False).
+    default_scope = parse_scope({"mode": "auto-tier1"})
+    pol_default = Policy.from_scope(default_scope)
+    assert "ep-ask-pricing" not in pol_default.rule_names
+    assert pol_default.decide("rollout-restart", "pricing-api", "auto-tier1").decision == "allow"
+
+    enabled = parse_scope({"mode": "auto-tier1", "policy": {"load_entry_points": True}})
+    pol = Policy.from_scope(enabled)
     assert "ep-ask-pricing" in pol.rule_names
     assert pol.decide("rollout-restart", "pricing-api", "auto-tier1").decision == "needs-approval"
     assert pol.decide("rollout-restart", "ledger-service", "auto-tier1").decision == "allow"
 
-    disabled = parse_scope({"mode": "auto-tier1", "policy": {"load_entry_points": False}})
-    pol2 = Policy.from_scope(disabled)
-    assert "ep-ask-pricing" not in pol2.rule_names
-    assert pol2.decide("rollout-restart", "pricing-api", "auto-tier1").decision == "allow"
+    # Entry points must also obey WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES.
+    monkeypatch.setenv("WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES", "trusted_pkg")
+    with pytest.raises(PermissionError, match="WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES"):
+        Policy.from_scope(enabled)

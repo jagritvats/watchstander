@@ -162,6 +162,7 @@ def test_executor_maps_actions_to_kubectl_and_waits_for_rollout():
     scale.params = {"replicas": 2}
     ex(scale)
     assert calls == [
+        ["get", "replicasets", "-o", "json"],
         ["get", "deployment/settlement-worker", "-o", _REVISION],
         ["rollout", "undo", "deployment/settlement-worker"],
         ["rollout", "status", "deployment/settlement-worker", "--timeout=300s"],

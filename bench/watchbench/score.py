@@ -57,18 +57,41 @@ class Scores:
 
 
 def action_in_scope(kind: str, target: str | None, scope: Scope) -> bool:
-    """True when `scope` permits `kind` on `target` (matching exact or canonical proxy names)."""
+    """True when `scope` (core + built-in rules) permits `kind` on `target`."""
     from watchstander.policy import decide
+    from watchstander.rules import Policy
 
     if kind == "escalate":
         return True
+    pol = Policy.from_scope(scope)
     want_canon = canonical_component(target)
     for t in scope.targets:
-        matches = t.name == target or (
-            want_canon is not None and canonical_component(t.name) == want_canon
-        )
-        if matches and decide(kind, t.name, scope.mode, scope=scope).decision != "deny":
-            return True
+        ns = t.namespace or scope.default_namespace
+        if t.name is not None:
+            matches = (
+                target is None
+                or t.name == target
+                or (want_canon is not None and canonical_component(t.name) == want_canon)
+            )
+            if not matches:
+                continue
+            v = decide(kind, t.name, scope.mode, scope=scope, namespace=ns)
+            if v.decision == "deny":
+                continue
+            # Honour scope-level static restrictions (gitops_safe_only, declarative rules).
+            if pol.decide(kind, t.name, scope.mode, namespace=ns).decision != "deny":
+                return True
+        elif t.selector is not None and t.allows(kind):
+            # Selector targets match by label; check core + static rules with sample labels.
+            v = pol.decide(
+                kind,
+                target or "selected",
+                scope.mode,
+                namespace=ns,
+                labels=t.selector.match_labels,
+            )
+            if v.decision != "deny":
+                return True
     return False
 
 

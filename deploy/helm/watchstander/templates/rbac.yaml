@@ -127,14 +127,14 @@ rules:
     verbs: [patch, update]
   {{- end }}
   {{- if $cms }}
-  # Change only allowlisted ConfigMaps named in scope targets. Never Secrets.
+  # Change only allowlisted ConfigMaps named in scope targets. Never Secrets. Patch only.
   - apiGroups: [""]
     resources: [configmaps]
     resourceNames:
       {{- range ($cms | uniq) }}
       - {{ . | quote }}
       {{- end }}
-    verbs: [patch, update]
+    verbs: [patch]
   {{- end }}
   {{- if $hpas }}
   - apiGroups: [autoscaling]
@@ -143,7 +143,7 @@ rules:
       {{- range ($hpas | uniq) }}
       - {{ . | quote }}
       {{- end }}
-    verbs: [get, list, patch, update]
+    verbs: [get, patch]
   {{- end }}
   {{- if $allowDeletePod }}
   - apiGroups: [""]
