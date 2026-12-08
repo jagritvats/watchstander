@@ -237,6 +237,64 @@ class Budget(_Strict):
     max_wall_seconds: float = Field(900, gt=0)
 
 
+class SignalSpec(_Strict):
+    """How far an alert is from recovered: one PromQL value and the side that is better."""
+
+    promql: str = Field(min_length=1)
+    direction: Literal["down", "up"] = "down"
+    target: float
+
+    def reached(self, v: float) -> bool:
+        return v <= self.target if self.direction == "down" else v >= self.target
+
+    def _distance(self, ref: float) -> float:
+        return max(abs(ref - self.target), 1e-9)
+
+    def better(self, v: float, ref: float, min_progress: float) -> bool:
+        """v is closer to the target than ref, by more than min_progress of the distance."""
+        if self.reached(ref):
+            return False
+        step = min_progress * self._distance(ref)
+        return v < ref - step if self.direction == "down" else v > ref + step
+
+    def worse_by(self, v: float, ref: float, margin: float) -> bool:
+        """v is further from the target than ref, by more than margin of ref's distance. A value
+        still at target is never worse; from a baseline at target, any clear miss is."""
+        if self.reached(v):
+            return False
+        if self.reached(ref):
+            ref = self.target
+        step = margin * self._distance(ref)
+        return v > ref + step if self.direction == "down" else v < ref - step
+
+
+class RecoverySettings(_Strict):
+    """How the agent decides an action worked (see watchstander.recovery). The floor is the
+    scope's recovery_timeout_seconds; while the alert's signal improves the check waits longer,
+    up to max_seconds."""
+
+    max_seconds: float = Field(900, gt=0)
+    #: The page (and the signal) must stay recovered this long; a flap restarts it.
+    hold_seconds: float = Field(60, ge=0)
+    #: Past the floor, give up once the signal has not improved for this long.
+    stall_seconds: float = Field(120, gt=0)
+    #: Ignore the signal getting worse this soon after the action (a rollout's own churn).
+    settle_seconds: float = Field(60, ge=0)
+    #: An improvement counts when it closes at least this share of the remaining distance.
+    min_progress: float = Field(0.02, ge=0, lt=1)
+    #: Harm: the signal ends further from target than at the action by this share of the distance.
+    worsen_margin: float = Field(0.5, gt=0)
+    #: Undo an action whose recovery merely timed out (no harm seen). Off: a person decides.
+    undo_on_timeout: bool = False
+    signals: dict[str, SignalSpec] = {}
+
+    @model_validator(mode="after")
+    def _ordered(self) -> RecoverySettings:
+        if self.hold_seconds >= self.max_seconds:
+            raise ValueError("hold_seconds must be shorter than max_seconds")
+        return self
+
+
 class Scope(_Strict):
     version: Literal[1] = 1
     namespace: str = "shop"
@@ -247,10 +305,23 @@ class Scope(_Strict):
     read: ReadSettings = ReadSettings()
     system: SystemSettings = SystemSettings()
     budget: Budget = Budget()
+    #: The floor: how long to wait for recovery when nothing shows progress.
     recovery_timeout_seconds: float = Field(120, gt=0)
+    recovery: RecoverySettings = RecoverySettings()
     approval_timeout_seconds: float = Field(600, gt=0)
+    #: Incidents investigated at once; more are refused (each has its own model budget).
+    max_open_incidents: int = Field(5, ge=1)
     #: Alerts are one incident when these labels agree (alertname always counts).
     dedup_labels: tuple[str, ...] = ("service", "namespace")
+
+    @model_validator(mode="after")
+    def _recovery_window(self) -> Scope:
+        if self.recovery.max_seconds < self.recovery_timeout_seconds:
+            raise ValueError(
+                f"recovery.max_seconds ({self.recovery.max_seconds:.0f}) is below "
+                f"recovery_timeout_seconds ({self.recovery_timeout_seconds:.0f})"
+            )
+        return self
 
     @field_validator("namespace")
     @classmethod

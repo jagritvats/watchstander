@@ -8,7 +8,8 @@ wrong estimate never accumulates. Money is integer micro-dollars.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from .money import fmt
@@ -36,6 +37,9 @@ class Budget:
     reserved_micros: int = 0
     reserved_tokens: int = 0
     started: float = field(default=-1.0)
+    #: Seconds spent waiting on people and on the cluster (approvals, rollouts, recovery checks):
+    #: not the agent's thinking time, so not counted against max_wall_s.
+    paused_s: float = 0.0
 
     def __post_init__(self) -> None:
         if self.started < 0:
@@ -43,7 +47,18 @@ class Budget:
 
     @property
     def elapsed_s(self) -> float:
-        return self.clock() - self.started
+        return self.clock() - self.started - self.paused_s
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        """Stop the wall clock while waiting on a person or on the cluster. Without this, a
+        9-minute approval plus a recovery check ran past the 15-minute cap and the agent never
+        got to read the outcome of its own action."""
+        t0 = self.clock()
+        try:
+            yield
+        finally:
+            self.paused_s += self.clock() - t0
 
     def check(self) -> None:
         if self.spent_micros + self.reserved_micros >= self.max_micros:

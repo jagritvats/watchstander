@@ -16,6 +16,7 @@ from watchstander.api import Incident
 from watchstander.cli import app, build_service
 from watchstander.events import EventLog
 from watchstander.llm.base import ScriptedModel
+from watchstander.recovery import ProgressRecoveryChecker
 from watchstander.scope import parse_scope
 from watchstander.tools.signals import Signals
 
@@ -58,9 +59,9 @@ def _investigator(mode: str):
 def test_serve_verifies_recovery_on_the_page_and_can_roll_back():
     svc, inv, ex = _investigator("approve-all")
     check = inv.recovery_check
-    assert isinstance(check, AlertRecoveryChecker)
+    assert isinstance(check, ProgressRecoveryChecker)
     assert check.alert == "OrderApiErrors"
-    assert check.timeout_seconds == 42
+    assert check.floor_seconds == 42
     # pages already firing when the incident opened are not "new" pages caused by the action
     assert check.initial_firing == {"OrderApiErrors", "SettlementLagGrowing"}
     assert inv.executor is ex and inv.rollback == ex.rollback
@@ -177,8 +178,12 @@ def test_chart_rbac_omits_read_only_and_empty_targets(tmp_path):
         return [r for r in rules if any(v in ("patch", "update") for v in r.get("verbs", []))]
 
     default_writes = write_rules(role_rules())
-    assert len(default_writes) == 1
-    assert set(default_writes[0]["resourceNames"]) == set(policy.TARGETS)
+    assert len(default_writes) == 2
+    for r in default_writes:
+        assert set(r["resourceNames"]) == set(policy.TARGETS)
+    by_resource = {tuple(r["resources"]): r["verbs"] for r in default_writes}
+    # a whole Deployment is only ever patched (restart, rollback); update only on the scale
+    assert by_resource == {("deployments",): ["patch"], ("deployments/scale",): ["patch", "update"]}
 
     # A per-target read-only mode excludes that target from RBAC write verbs.
     mixed = write_rules(
@@ -187,7 +192,7 @@ def test_chart_rbac_omits_read_only_and_empty_targets(tmp_path):
             "    - name: pricing-api\n"
         )
     )
-    assert len(mixed) == 1 and mixed[0]["resourceNames"] == ["pricing-api"]
+    assert len(mixed) == 2 and all(r["resourceNames"] == ["pricing-api"] for r in mixed)
 
     # Empty targets or all-read-only targets must not emit an empty resourceNames (which would
     # grant cluster-wide namespace write access).

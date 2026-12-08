@@ -75,6 +75,11 @@ class NothingToRollBack(Exception):
     """The action changed no spec (a restart), so there is nothing to undo; a person takes over."""
 
 
+class StillConverging(Exception):
+    """The change was applied but the rollout did not finish in time. It counts as executed: the
+    recovery check judges it, and it can still be undone."""
+
+
 _PROPOSE_DOC = (
     "Propose a remediation. kinds: rollout-restart, rollback-deployment, replay-dlq, "
     "scale-deployment, set-config. target is a deployment name. The policy decides "
@@ -106,6 +111,7 @@ class Proposal:
     approved_by: str | None = None
     error: str | None = None
     recovered: bool | None = None
+    recovery_detail: str | None = None
     rolled_back: bool = False
     rollback_error: str | None = None
 
@@ -286,8 +292,25 @@ class Investigator:
         self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
         approved = v.decision == "allow"
         if v.decision == "needs-approval" and self.approver is not None:
-            approved = bool(self.approver(p))
+            with self.budget.paused():
+                approved = bool(self.approver(p))
             p.approved_by_human = approved
+            if approved:
+                # minutes may have passed: another incident may have acted on the target, a
+                # cooldown or the per-incident cap may now apply. A yes approves this action
+                # under the rules as they stand now, not as they stood when it was asked.
+                again = self.policy.decide(
+                    kind,
+                    target,
+                    self.mode,
+                    executable=self.executable,
+                    params=params,
+                    incident=self.incident_id,
+                    history=self.history,
+                )
+                if again.decision == "deny":
+                    approved = False
+                    p.decision, p.policy_reason = "deny", f"after approval: {again.reason}"
         self.events.emit(
             "action.decided",
             action=kind,
@@ -297,6 +320,8 @@ class Investigator:
             approved_by=p.approved_by,
         )
         if not approved:
+            if p.decision == "deny" and v.decision == "needs-approval":
+                return f"not executed: approved, but {p.policy_reason}"
             return (
                 f"not executed: {v.reason}"
                 if v.decision != "needs-approval"
@@ -309,27 +334,88 @@ class Investigator:
             self.events.emit("action.failed", action=kind, target=target, error=p.policy_reason)
             return f"not executed: {p.policy_reason}; one action at a time"
         try:
-            return self._execute(p)
+            with self.budget.paused():
+                return self._execute(p)
         finally:
             self.history.finish(self.incident_id, kind, target, executed=p.executed)
 
     def _execute(self, p: Proposal) -> str:
         kind, target = p.kind, p.target
+        before = getattr(self.recovery_check, "before_action", None)
+        if before is not None:
+            try:
+                before(p)
+            except Exception as e:  # a snapshot that fails must not block the action
+                self.events.emit(
+                    "recovery.snapshot_failed", action=kind, target=target, error=str(e)
+                )
+        converging = ""
         try:
             self.executor(p)
+        except StillConverging as e:
+            converging = str(e)
         except Exception as e:
             p.error = f"{type(e).__name__}: {e}"
             self.events.emit("action.failed", action=kind, target=target, error=p.error)
             return f"{kind} on {target} failed: {p.error}"
         p.executed = True
-        self.events.emit("action.executed", action=kind, target=target)
+        if converging:
+            self.events.emit("action.executed", action=kind, target=target, note=converging)
+        else:
+            self.events.emit("action.executed", action=kind, target=target)
         if self.recovery_check is None:
             return f"executed {kind} on {target}"
-        ok = bool(self.recovery_check(p))
+        try:
+            res = self.recovery_check(p)
+        except Exception as e:
+            # the check itself broke (Prometheus down, a bad query): we do not know whether the
+            # action helped, so it is neither verified nor undone; a person decides.
+            p.recovery_detail = f"recovery check failed: {type(e).__name__}: {e}"
+            self.events.emit(
+                "recovery.checked",
+                action=kind,
+                target=target,
+                recovered=False,
+                harm=False,
+                undo=False,
+                reason=p.recovery_detail,
+            )
+            self.events.emit(
+                "action.left_in_place", action=kind, target=target, reason=p.recovery_detail
+            )
+            return (
+                f"executed {kind} on {target}, but {p.recovery_detail}; it stays in place. "
+                "Escalate to a human with your diagnosis."
+            )
+        ok = bool(res)
         p.recovered = ok
-        self.events.emit("recovery.checked", action=kind, target=target, recovered=ok)
+        # A plain bool (older checks) means "failed, undo"; a RecoveryResult says why, and
+        # whether there is evidence the action made things worse.
+        harm = getattr(res, "harm", not ok)
+        undo = getattr(res, "undo", not ok)
+        why = getattr(res, "reason", "")
+        p.recovery_detail = why or None
+        self.events.emit(
+            "recovery.checked",
+            action=kind,
+            target=target,
+            recovered=ok,
+            harm=harm,
+            undo=undo,
+            reason=why,
+            seconds=getattr(res, "seconds", None),
+            signal_start=getattr(res, "signal_start", None),
+            signal_end=getattr(res, "signal_end", None),
+        )
         if ok:
-            return f"executed {kind} on {target}; recovery verified"
+            return f"executed {kind} on {target}; recovery verified" + (f" ({why})" if why else "")
+        if not undo:
+            self.events.emit("action.left_in_place", action=kind, target=target, reason=why)
+            return (
+                f"executed {kind} on {target}; not recovered yet ({why}), and nothing shows it "
+                "made things worse, so it stays in place. Escalate to a human with your "
+                "diagnosis and this progress."
+            )
         if self.rollback is None:
             return f"executed {kind} on {target}; recovery failed (no rollback handler attached)"
         try:
