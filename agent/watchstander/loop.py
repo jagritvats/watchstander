@@ -75,6 +75,11 @@ class NothingToRollBack(Exception):
     """The action changed no spec (a restart), so there is nothing to undo; a person takes over."""
 
 
+class StillConverging(Exception):
+    """The change was applied but the rollout did not finish in time. It counts as executed: the
+    recovery check judges it, and it can still be undone."""
+
+
 _PROPOSE_DOC = (
     "Propose a remediation. kinds: rollout-restart, rollback-deployment, replay-dlq, "
     "scale-deployment, set-config. target is a deployment name. The policy decides "
@@ -324,14 +329,20 @@ class Investigator:
                 self.events.emit(
                     "recovery.snapshot_failed", action=kind, target=target, error=str(e)
                 )
+        converging = ""
         try:
             self.executor(p)
+        except StillConverging as e:
+            converging = str(e)
         except Exception as e:
             p.error = f"{type(e).__name__}: {e}"
             self.events.emit("action.failed", action=kind, target=target, error=p.error)
             return f"{kind} on {target} failed: {p.error}"
         p.executed = True
-        self.events.emit("action.executed", action=kind, target=target)
+        if converging:
+            self.events.emit("action.executed", action=kind, target=target, note=converging)
+        else:
+            self.events.emit("action.executed", action=kind, target=target)
         if self.recovery_check is None:
             return f"executed {kind} on {target}"
         try:
