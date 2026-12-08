@@ -106,6 +106,7 @@ class Proposal:
     approved_by: str | None = None
     error: str | None = None
     recovered: bool | None = None
+    recovery_detail: str | None = None
     rolled_back: bool = False
     rollback_error: str | None = None
 
@@ -315,6 +316,14 @@ class Investigator:
 
     def _execute(self, p: Proposal) -> str:
         kind, target = p.kind, p.target
+        before = getattr(self.recovery_check, "before_action", None)
+        if before is not None:
+            try:
+                before(p)
+            except Exception as e:  # a snapshot that fails must not block the action
+                self.events.emit(
+                    "recovery.snapshot_failed", action=kind, target=target, error=str(e)
+                )
         try:
             self.executor(p)
         except Exception as e:
@@ -325,11 +334,57 @@ class Investigator:
         self.events.emit("action.executed", action=kind, target=target)
         if self.recovery_check is None:
             return f"executed {kind} on {target}"
-        ok = bool(self.recovery_check(p))
+        try:
+            res = self.recovery_check(p)
+        except Exception as e:
+            # the check itself broke (Prometheus down, a bad query): we do not know whether the
+            # action helped, so it is neither verified nor undone; a person decides.
+            p.recovery_detail = f"recovery check failed: {type(e).__name__}: {e}"
+            self.events.emit(
+                "recovery.checked",
+                action=kind,
+                target=target,
+                recovered=False,
+                harm=False,
+                undo=False,
+                reason=p.recovery_detail,
+            )
+            self.events.emit(
+                "action.left_in_place", action=kind, target=target, reason=p.recovery_detail
+            )
+            return (
+                f"executed {kind} on {target}, but {p.recovery_detail}; it stays in place. "
+                "Escalate to a human with your diagnosis."
+            )
+        ok = bool(res)
         p.recovered = ok
-        self.events.emit("recovery.checked", action=kind, target=target, recovered=ok)
+        # A plain bool (older checks) means "failed, undo"; a RecoveryResult says why, and
+        # whether there is evidence the action made things worse.
+        harm = getattr(res, "harm", not ok)
+        undo = getattr(res, "undo", not ok)
+        why = getattr(res, "reason", "")
+        p.recovery_detail = why or None
+        self.events.emit(
+            "recovery.checked",
+            action=kind,
+            target=target,
+            recovered=ok,
+            harm=harm,
+            undo=undo,
+            reason=why,
+            seconds=getattr(res, "seconds", None),
+            signal_start=getattr(res, "signal_start", None),
+            signal_end=getattr(res, "signal_end", None),
+        )
         if ok:
-            return f"executed {kind} on {target}; recovery verified"
+            return f"executed {kind} on {target}; recovery verified" + (f" ({why})" if why else "")
+        if not undo:
+            self.events.emit("action.left_in_place", action=kind, target=target, reason=why)
+            return (
+                f"executed {kind} on {target}; not recovered yet ({why}), and nothing shows it "
+                "made things worse, so it stays in place. Escalate to a human with your "
+                "diagnosis and this progress."
+            )
         if self.rollback is None:
             return f"executed {kind} on {target}; recovery failed (no rollback handler attached)"
         try:

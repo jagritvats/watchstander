@@ -16,6 +16,7 @@ from watchstander.api import Incident
 from watchstander.cli import app, build_service
 from watchstander.events import EventLog
 from watchstander.llm.base import ScriptedModel
+from watchstander.recovery import ProgressRecoveryChecker
 from watchstander.scope import parse_scope
 from watchstander.tools.signals import Signals
 
@@ -58,9 +59,9 @@ def _investigator(mode: str):
 def test_serve_verifies_recovery_on_the_page_and_can_roll_back():
     svc, inv, ex = _investigator("approve-all")
     check = inv.recovery_check
-    assert isinstance(check, AlertRecoveryChecker)
+    assert isinstance(check, ProgressRecoveryChecker)
     assert check.alert == "OrderApiErrors"
-    assert check.timeout_seconds == 42
+    assert check.floor_seconds == 42
     # pages already firing when the incident opened are not "new" pages caused by the action
     assert check.initial_firing == {"OrderApiErrors", "SettlementLagGrowing"}
     assert inv.executor is ex and inv.rollback == ex.rollback

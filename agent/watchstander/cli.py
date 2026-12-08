@@ -244,6 +244,13 @@ def config_check(config: Path = CONFIG, as_json: bool = typer.Option(False, "--j
         )
     console.print(f"rules: {', '.join(summary['rules']) or '(none)'}")
     console.print(f"readable kinds: {', '.join(scope.read.kinds)}")
+    r = scope.recovery
+    console.print(
+        f"recovery: floor {scope.recovery_timeout_seconds:.0f}s, up to {r.max_seconds:.0f}s while "
+        f"improving, hold {r.hold_seconds:.0f}s; "
+        f"{'undo' if r.undo_on_timeout else 'escalate, leave in place'} on a timeout"
+    )
+    console.print(f"recovery signals: {', '.join(sorted(r.signals)) or '(none: alert state only)'}")
 
 
 @config_app.command("explain")
@@ -315,8 +322,9 @@ def build_service(
     """The service `serve` runs. In an acting mode every investigation gets an executor, a
     recovery check on its own page, and (through the executor) a rollback. One action history
     is shared by all incidents, so cooldowns and the one-action-per-target lock see them all."""
-    from .act import AlertRecoveryChecker, KubeExecutor, firing_pages
+    from .act import KubeExecutor, firing_pages
     from .api import Service
+    from .recovery import ProgressRecoveryChecker
     from .rules import ActionHistory, Policy
     from .tools import Signals
 
@@ -337,10 +345,11 @@ def build_service(
             events=events,
             approver=approver,
             executor=make_executor() if acting else None,
-            recovery_check=AlertRecoveryChecker(
+            recovery_check=ProgressRecoveryChecker(
                 signals,
                 incident.alert,
-                timeout_seconds=scope.recovery_timeout_seconds,
+                scope.recovery,
+                floor_seconds=scope.recovery_timeout_seconds,
                 initial_firing=firing_pages(signals),
             )
             if acting
