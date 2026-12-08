@@ -1,0 +1,17 @@
+{"seq": 1, "ts": 1796717677.995, "kind": "incident.opened", "alert": "SettlementDeadLetters", "labels": {"alertname": "SettlementDeadLetters", "service": "settlement-worker", "severity": "page", "summary": "Order events are being dead-lettered and will not settle without intervention."}}
+{"seq": 2, "ts": 1796717677.995, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["prom_query"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 3, "ts": 1796717677.996, "kind": "tool.called", "tool": "prom_query", "input": {"promql": "ALERTS{alertstate=\"firing\",severity=\"page\"}"}, "evidence": "E1", "chars": 84}
+{"seq": 4, "ts": 1796717677.996, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["k8s_get"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 5, "ts": 1796717678.101, "kind": "tool.called", "tool": "k8s_get", "input": {"kind": "pods"}, "evidence": "E2", "chars": 1789}
+{"seq": 6, "ts": 1796717678.101, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["submit_diagnosis"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 7, "ts": 1796717678.101, "kind": "diagnosis.drafted", "component": "pricing-api", "mechanism": "bad-config-deploy", "evidence": ["E1", "E2"]}
+{"seq": 8, "ts": 1796717678.101, "kind": "tool.called", "tool": "submit_diagnosis", "input": {"component": "pricing-api", "mechanism": "bad-config-deploy", "summary": "scripted live check", "evidence_ids": ["E1", "E2"]}, "evidence": null, "chars": 18}
+{"seq": 9, "ts": 1796717678.101, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["propose_action"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 10, "ts": 1796717678.101, "kind": "action.proposed", "action": "rollout-restart", "target": "pricing-api", "tier": 1, "reason": "scripted live check"}
+{"seq": 11, "ts": 1796717678.101, "kind": "action.decided", "action": "rollout-restart", "target": "pricing-api", "decision": "allow", "approved": true, "approved_by": null}
+{"seq": 12, "ts": 1796717689.903, "kind": "action.executed", "action": "rollout-restart", "target": "pricing-api"}
+{"seq": 13, "ts": 1796717810.195, "kind": "recovery.checked", "action": "rollout-restart", "target": "pricing-api", "recovered": false, "harm": true, "undo": true, "reason": "the recovery signal got worse after the action: 0.654 -> 1.47 (down is better)", "seconds": 120.3, "signal_start": 0.6544888888888888, "signal_end": 1.4666666666666666}
+{"seq": 14, "ts": 1796717810.195, "kind": "action.rollback_skipped", "action": "rollout-restart", "target": "pricing-api", "reason": "a restart of pricing-api changed no spec; nothing to undo"}
+{"seq": 15, "ts": 1796717810.195, "kind": "tool.called", "tool": "propose_action", "input": {"kind": "rollout-restart", "target": "pricing-api", "reason": "scripted live check", "evidence_ids": ["E1"]}, "evidence": null, "chars": 164}
+{"seq": 16, "ts": 1796717810.195, "kind": "model.turn", "model": "scripted", "stop": "end", "tools": [], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 17, "ts": 1796717810.195, "kind": "incident.closed", "stopped_by": "done", "budget": {"usd": "$0.000000", "usd_cap": "$0.010000", "tokens": 0, "tool_calls": 4, "wall_s": 0.1}}

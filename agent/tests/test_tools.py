@@ -168,7 +168,7 @@ def test_trace_summary_orders_spans_and_marks_errors():
             },
         )
 
-    lines = _signals(handler).trace("abc").splitlines()
+    lines = _signals(handler).trace("0af7651916cd43dd8448eb211c80319c").splitlines()
     assert lines[0] == "+0ms ledger-service POST /orders 900.0ms ERROR"
     assert lines[1].startswith("+500ms ledger-service orders.placed publish")
 
@@ -199,3 +199,13 @@ def test_transcript_converts_to_claude_messages_with_raw_blocks_kept():
         "is_error": False,
     }
     assert msgs[3]["content"][1] == {"type": "tool_use", "id": "t2", "name": "y", "input": {"a": 1}}
+
+
+def test_a_trace_id_cannot_steer_the_tempo_url():
+    import pytest
+    from watchstander.tools.signals import Signals
+
+    s = Signals(tempo="http://tempo.test")
+    for bad in ["../../status/config", "abc?limit=1", "0123456789abcdef/../x", "xyz"]:
+        with pytest.raises(ValueError, match="not a trace id"):
+            s.trace(bad)

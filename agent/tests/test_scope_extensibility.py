@@ -234,10 +234,12 @@ def test_helm_rbac_renders_one_role_per_namespace_and_selector_rules(tmp_path):
     assert set(roles) == {"shop", "payments"} and set(bindings) == {"shop", "payments"}
 
     shop_writes = [r for r in roles["shop"]["rules"] if "patch" in r["verbs"]]
-    assert len(shop_writes) == 1 and shop_writes[0]["resourceNames"] == ["web"]
+    assert len(shop_writes) == 2
+    assert all(r["resourceNames"] == ["web"] for r in shop_writes)
 
     pay_writes = [r for r in roles["payments"]["rules"] if "patch" in r["verbs"]]
-    assert len(pay_writes) == 1 and "resourceNames" not in pay_writes[0]
+    assert len(pay_writes) == 2
+    assert all("resourceNames" not in r for r in pay_writes)
 
 
 # ---- entry-point policy plugins ----------------------------------------------------------

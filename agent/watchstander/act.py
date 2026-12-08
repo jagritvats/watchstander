@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from .loop import NothingToRollBack, Proposal
+from .loop import NothingToRollBack, Proposal, StillConverging
 from .policy import CATALOG
 from .scope import DEFAULT_SCOPE, RESOURCE_RATIO_CEILING, Scope, Target, narrower
 from .tools.kube import Runner, _default_context, _run, kubectl_base, name_ok
@@ -118,12 +118,14 @@ class KubeExecutor:
     context: str = field(default_factory=_default_context)
     namespace: str = "shop"
     run: Runner = field(default=_run)
-    #: For scale-deployment without a proposed count, the replica count to set.
-    replicas: int = 2
+    #: For scale-deployment without a proposed count. None (the default) refuses: a scale with no
+    #: count is ambiguous, and a fixed default can cut capacity in the middle of an incident.
+    replicas: int | None = None
     supported: frozenset[str] = SUPPORTED
     #: Re-checked here (defence in depth): only the scope's targets, never tier 3.
     scope: Scope = DEFAULT_SCOPE
-    _previous_replicas: dict[str, int] = field(default_factory=dict, repr=False)
+    #: target -> (replicas before the scale, replicas the agent set)
+    _previous_replicas: dict[str, tuple[int, int]] = field(default_factory=dict, repr=False)
     #: target -> (revision before the rollback, revision it produced)
     _revisions: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
     #: target -> (container, previous limits dict)
@@ -181,6 +183,8 @@ class KubeExecutor:
 
     def _replicas(self, p: Proposal, t: Target) -> int:
         wanted = p.params.get("replicas", self.replicas)
+        if wanted is None:
+            raise ValueError(f"scale-deployment on {p.target} needs a replica count")
         return max(t.replicas.min, min(int(wanted), t.replicas.max))
 
     def _config_args(self, p: Proposal, t: Target, wname: str) -> tuple[str, str, str]:
@@ -411,6 +415,12 @@ class KubeExecutor:
         after = self._k_out(*args, "--dry-run=server", "-o", "yaml", namespace=ns)
         return DryRunResult(command=cmd_str, diff=_yaml_diff(before, after, label=ref))
 
+    def _wait(self, ref: str, what: str, *, namespace: str | None = None) -> None:
+        try:
+            self._k("rollout", "status", ref, "--timeout=300s", namespace=namespace)
+        except RuntimeError as e:
+            raise StillConverging(f"{what} applied; rollout not finished: {e}") from e
+
     def __call__(self, p: Proposal) -> None:
         t, wname, ns = self._resolve_target(p, "")
         ref = self._ref(t, wname)
@@ -419,10 +429,12 @@ class KubeExecutor:
         elif p.kind == "rollback-deployment":
             before = self._revision(ref, namespace=ns)
             self._k("rollout", "undo", ref, namespace=ns)
-            self._k("rollout", "status", ref, "--timeout=300s", namespace=ns)
-            after = self._revision(ref, namespace=ns)
-            if before and after:
-                self._revisions[wname] = (before, after)
+            try:
+                self._wait(ref, "rollback", namespace=ns)
+            finally:  # record the revisions even when the rollout is slow, so it can be undone
+                after = self._revision(ref, namespace=ns)
+                if before and after:
+                    self._revisions[wname] = (before, after)
             return
         elif p.kind == "delete-pod":
             pod = name_ok(str(p.params.get("pod") or ""))
@@ -430,14 +442,11 @@ class KubeExecutor:
             self._k("delete", f"pod/{pod}", namespace=ns)
             return
         elif p.kind in ("scale-deployment", "pause-traffic"):
-            try:
-                prev = int(self._k_out("get", ref, "-o", "jsonpath={.spec.replicas}", namespace=ns))
-            except (RuntimeError, ValueError):
-                prev = None
-            if prev is not None and prev >= 0:
-                self._previous_replicas[wname] = prev
-            replicas = 0 if p.kind == "pause-traffic" else self._replicas(p, t)
-            self._k("scale", ref, f"--replicas={replicas}", namespace=ns)
+            n = 0 if p.kind == "pause-traffic" else self._replicas(p, t)
+            prev = self._spec_replicas(ref, namespace=ns)
+            self._k("scale", ref, f"--replicas={n}", namespace=ns)
+            if prev is not None:
+                self._previous_replicas[wname] = (prev, n)
         elif p.kind == "set-resources":
             cname, prev_limits, req_limits = self._resources_plan(p, t, ref, ns)
             self._previous_resources[wname] = (cname, prev_limits)
@@ -490,7 +499,7 @@ class KubeExecutor:
             return
         else:
             raise NotImplementedError(f"no executor for {p.kind}")
-        self._k("rollout", "status", ref, "--timeout=300s", namespace=ns)
+        self._wait(ref, p.kind, namespace=ns)
 
     def rollback(self, p: Proposal) -> None:
         t, wname, ns = self._resolve_target(p, "rollback of ")
@@ -518,9 +527,17 @@ class KubeExecutor:
                 )
             self._k("rollout", "undo", ref, f"--to-revision={before}", namespace=ns)
         elif p.kind in ("scale-deployment", "pause-traffic"):
-            prev = self._previous_replicas.get(wname)
-            if prev is None:
+            recorded = self._previous_replicas.get(wname)
+            if recorded is None:
                 raise RuntimeError(f"no previous replica count recorded for {wname}")
+            prev, set_to = recorded
+            now = self._spec_replicas(ref, namespace=ns)
+            if now != set_to:
+                raise RuntimeError(
+                    f"{wname} has {now if now is not None else '?'} replicas, not the "
+                    f"{set_to} the agent set: someone (or an autoscaler) changed it since, so "
+                    "the agent leaves it alone"
+                )
             self._k("scale", ref, f"--replicas={prev}", namespace=ns)
         elif p.kind == "set-resources":
             rec = self._previous_resources.get(wname)
@@ -575,6 +592,13 @@ class KubeExecutor:
         else:
             raise NotImplementedError(f"no rollback for {p.kind}")
         self._k("rollout", "status", ref, "--timeout=300s", namespace=ns)
+
+    def _spec_replicas(self, dep: str, *, namespace: str | None = None) -> int | None:
+        try:
+            n = int(self._k_out("get", dep, "-o", "jsonpath={.spec.replicas}", namespace=namespace))
+        except (RuntimeError, ValueError):
+            return None
+        return n if n >= 0 else None
 
     def _revision(self, dep: str, *, namespace: str | None = None) -> str:
         try:

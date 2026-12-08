@@ -16,6 +16,8 @@ spec:
       serviceAccountName: watchstander
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: watchstander
@@ -38,6 +40,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.approvals.tokenSecret | default (printf "%s-approvals" .Release.Name) }}
                   key: token
+            {{- if .Values.alerts.tokenSecret }}
+            - name: WATCHSTANDER_ALERTS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.alerts.tokenSecret }}
+                  key: token
+            {{- end }}
           {{- if .Values.model.apiKeySecret }}
           envFrom:
             - secretRef:
@@ -46,7 +55,7 @@ spec:
           ports:
             - {name: http, containerPort: 8090}
           readinessProbe:
-            httpGet: {path: /incidents, port: http}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 10
           securityContext:
             allowPrivilegeEscalation: false

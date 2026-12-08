@@ -74,14 +74,27 @@ rules:
   {{- end }}
   {{- if $depSelector }}
   # Selector-based Deployment target: Kubernetes RBAC cannot filter by label selector, so this
-  # grants kind-level patch/update and the agent checks live labels before acting (weaker lock).
+  # grants kind-level patch on deployments (and patch/update on deployments/scale); the agent
+  # verifies live labels before acting (weaker lock).
   - apiGroups: [apps]
-    resources: [deployments, deployments/scale]
+    resources: [deployments]
+    verbs: [patch]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
     verbs: [patch, update]
   {{- else if $deps }}
-  # Act on Deployment targets listed in the scope only.
+  # Act: restart and roll back (both a patch), on the scope's writable Deployment targets only.
+  # No update: nothing the executor runs replaces a whole Deployment.
   - apiGroups: [apps]
-    resources: [deployments, deployments/scale]
+    resources: [deployments]
+    resourceNames:
+      {{- range $deps }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [patch]
+  # Scale: the scale subresource only (kubectl scale may PUT it).
+  - apiGroups: [apps]
+    resources: [deployments/scale]
     resourceNames:
       {{- range $deps }}
       - {{ . | quote }}
@@ -91,12 +104,22 @@ rules:
   {{- if $stsSelector }}
   # Selector-based StatefulSet target (weaker lock: agent checks live labels before acting).
   - apiGroups: [apps]
-    resources: [statefulsets, statefulsets/scale]
+    resources: [statefulsets]
+    verbs: [patch]
+  - apiGroups: [apps]
+    resources: [statefulsets/scale]
     verbs: [patch, update]
   {{- else if $sts }}
   # Act on StatefulSet targets listed in the scope only.
   - apiGroups: [apps]
-    resources: [statefulsets, statefulsets/scale]
+    resources: [statefulsets]
+    resourceNames:
+      {{- range $sts }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [patch]
+  - apiGroups: [apps]
+    resources: [statefulsets/scale]
     resourceNames:
       {{- range $sts }}
       - {{ . | quote }}

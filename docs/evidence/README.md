@@ -2,6 +2,16 @@
 
 Screenshots and records from real runs, not mock-ups. Each one says where it came from.
 
+## 2026-12-08: progress-aware recovery, and an audit
+
+After the right fix, the dead-letter page kept firing for 285.8 s and the postgres-latency page
+for 125.7 s; the old fixed 120 s check would have undone the first (redeploying the bad config)
+and escalated the second. The new check verified both, caught a wrong fix, refused a forged
+webhook, and the narrowed RBAC was checked with `can-i`.
+[`runs/2026-12-08-recovery/`](runs/2026-12-08-recovery/), script:
+[`verify_recovery.py`](verify_recovery.py). The three reviews that found the rest, and why the
+recovery bug went unnoticed: [`audit-2026-12-08.md`](audit-2026-12-08.md).
+
 ## 2026-12-07: the agent fixes, checked live before merging
 
 The real service (as `watchstander serve` builds it) against the k3d cluster, with a scripted
@@ -40,5 +50,5 @@ trace from inside it and the teardown check;
 
 ## Problems found by running it
 
-[`found-live.md`](found-live.md): twenty problems that passed the unit tests and failed on a real
+[`found-live.md`](found-live.md): twenty-one problems that passed the unit tests and failed on a real
 cluster, with cause and fix.

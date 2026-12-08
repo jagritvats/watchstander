@@ -10,7 +10,7 @@ sustain_seconds: 15
 revert:
   - type: set-env
     deployment: ledger-service
-    env: {BUILD_ID: "baseline"}
+    unset: [BUILD_ID]
 revert_restart: [ledger-service]
 expected_alerts: [OrderApiSlow, OrderApiErrors]
 ground_truth:

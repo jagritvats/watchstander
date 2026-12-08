@@ -123,7 +123,12 @@ notifications:
   webhook_url_env: WATCHSTANDER_WEBHOOK_URL
   slack_webhook_env: WATCHSTANDER_SLACK_WEBHOOK
   public_url: https://watchstander.internal
-recovery_timeout_seconds: 120    # how long the page has to clear before the agent rolls back
+recovery_timeout_seconds: 120    # the floor: how long to wait when nothing shows progress
+recovery:                        # see "Verifying recovery" below
+  max_seconds: 900               # wait up to this long while the signal improves
+  hold_seconds: 60               # the page must stay clear this long (a flap restarts it)
+  signals:
+    SettlementLagGrowing: {promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})', direction: down, target: 200}
 approval_timeout_seconds: 600    # an unanswered approval counts as declined
 dedup_labels: [service, namespace]   # one incident per alertname + these labels
 ```
@@ -161,6 +166,55 @@ The built-in rules, configured by the scope's `policy:` block:
 - a rule cannot allow anything; one that answers `allow` is treated as a bug and *denies*;
 - a rule that raises denies, and the reason names it (fail closed);
 - adding any rule never makes a decision more permissive than it was without it.
+
+## Verifying recovery
+
+After an action runs, the agent decides whether it worked. A fixed wait gets this wrong in both
+directions: consumer lag after a correct rollback drains at (consume rate - produce rate), so the
+page can keep firing for minutes while the backlog falls steadily, and undoing that rollback would
+redeploy the known-bad revision; and an alert that clears for one poll and comes back is not a
+recovery. So the check has three outcomes, and only evidence of harm undoes anything:
+
+| Outcome | When | What happens |
+|---|---|---|
+| **recovered** | the page is clear, its signal (if any) is at target, and both stay so for `hold_seconds` | done |
+| **harm** | a page fires that was not firing or pending just before the action; or the signal is clearly worse than just before the action (`worsen_margin`) and has stopped recovering, after `settle_seconds` | undo: exact-revision rollback, previous replica count; a restart is escalated |
+| **not recovered, no harm** | past the floor (`recovery_timeout_seconds`) with no progress for `stall_seconds`; or still improving at `max_seconds` | left in place; the agent escalates with the signal's start and end values and, if improving, an estimate of the time left. `undo_on_timeout: true` restores the old undo-on-timeout behaviour |
+
+A **signal** is one PromQL value per alert and the side that is better:
+
+```yaml
+recovery:
+  max_seconds: 900        # the cap, only reached while the signal keeps improving
+  hold_seconds: 60
+  stall_seconds: 120      # past the floor, give up once no progress for this long
+  settle_seconds: 60      # a rollout's own churn (lag rising while pods restart) is not harm
+  min_progress: 0.02      # progress closes at least 2% of the remaining distance
+  worsen_margin: 0.5      # harm: further from target than before the action by 50% of the distance
+  undo_on_timeout: false
+  signals:
+    SettlementLagGrowing:
+      promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})'
+      direction: down     # down: smaller is better; up: larger is better
+      target: 200         # the alert's threshold is a good default
+```
+
+Notes:
+
+- Use a shorter window in the signal than the alert uses (`rate(...[1m])` against an alert on
+  `[2m]` with `for: 2m`): the signal then shows progress, or harm, before the alert can.
+- The signal at target while the alert is still firing counts as progress: the alert's own
+  windows and `for:` are catching up, so the check keeps waiting rather than failing.
+- Several series: the worst one is judged (the largest for `down`, the smallest for `up`).
+- The "already firing" snapshot and the signal's baseline are taken just before the action runs,
+  so a second symptom that began during the investigation or an approval wait is not blamed on it.
+- An alert with no signal is judged on its state alone (clear, then held). Nothing then shows
+  progress, so it fails at the floor, and since that is no evidence of harm it is left in place.
+- Prometheus unreachable, or a check that crashes, is no verdict: left in place, escalated.
+
+`watchstander config check` prints the window and which alerts have signals. The shop example
+(`examples/scope/shop.yaml`) and the Helm chart configure signals for every settlement and order
+page.
 
 ## Extending the policy
 

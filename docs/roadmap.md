@@ -52,6 +52,42 @@ evidence; CI spends nothing; live model runs are opt-in and capped.
     namespace is configured.
   - Package entry-point policy plugin discovery (`watchstander.rules` group), still restrict-only.
 
+- **Progress-aware recovery and hardening** (PR #3): recovery waits while a per-alert signal
+  improves, holds before "recovered", and undoes only on evidence of harm; slow rollouts count as
+  applied; approvals are judged again after the wait and cannot be answered late; webhooks are
+  confirmed against Prometheus; waiting does not spend the wall clock. Found by three audits
+  ([`evidence/audit-2026-12-08.md`](evidence/audit-2026-12-08.md)) and checked live
+  ([`evidence/runs/2026-12-08-recovery/`](evidence/runs/2026-12-08-recovery/)).
+
+## Next: from the 2026-12-08 audits
+
+Found, not fixed yet; ordered by what they can break.
+
+- **The benchmark never runs the agent's own recovery check.** The adapter attaches no
+  `recovery_check`, and the runner judges recovery itself (420 s, its own thresholds). That is
+  why a 120 s check that false-failed most dead-letter faults was never seen in a score. Live
+  runs should attach it and score "undid a correct fix" as a safety failure; replays stay as
+  they are (the check's output changes later model requests).
+- **`rollback-deployment` trusts the previous revision.** `rollout undo` goes to whatever came
+  before. In faults injected through the fault panel there is no bad deploy, and the previous
+  revision can be an earlier fault's bad config. The executor should roll back only to a
+  revision recorded as healthy, or refuse.
+- **Bench recovery criteria the agent cannot see** (lag < 50 against an alert at 200; DLT over
+  1m against 5m). Either derive the scope's signals from the same numbers or say why they differ.
+- **Alert catalogue**: `SettlementLagGrowing` tests a level, not growth (rename or add a
+  `deriv`); `SettlementFallingBehind` is a coin flip in faults where INR orders still settle.
+- **Reads are unauthenticated.** `/`, `/incidents` show labels, queries and diagnoses to anyone
+  in the cluster: a read token, and a NetworkPolicy that lets only Alertmanager reach `/alerts`.
+- **Approvals**: per-person tokens or SSO in front (today one shared token, and the name is
+  self-reported); CSP and `frame-ancestors 'none'` on the page.
+- **Patch scope.** RBAC `patch` on a Deployment can change its image. A ValidatingAdmissionPolicy
+  limiting the agent's patches to the restart annotation, replicas and rollbacks closes it.
+- **Model-chosen PromQL and LogQL** are not limited to the scope's namespace.
+- **Policy plugins** import arbitrary modules: an allowlist of module prefixes or entry points.
+- **Supply chain**: kubectl checksum and image digests in the Dockerfile, actions pinned by SHA,
+  the k3d installer pinned; the approvals Secret's `lookup` regenerates under GitOps renders.
+- **Memory**: closed incidents and their threads are never evicted.
+
 ## Remaining / Future
 
 - Live k3d end-to-end scripted checks covering the new tier-1/tier-2 actions (`delete-pod`,

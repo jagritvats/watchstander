@@ -20,6 +20,13 @@ approvals:
   # Or name an existing Secret with key "token".
   tokenSecret: ""
 
+alerts:
+  # Every webhook is checked against Prometheus before an incident opens, and the investigation
+  # uses Prometheus's labels, not the request's. To also require a bearer token on the webhook,
+  # name a Secret with key "token" here and give Alertmanager the same token
+  # (receivers[].webhook_configs[].http_config.authorization.credentials).
+  tokenSecret: ""
+
 # What the agent may look at and change: the scope file (docs/scope.md), rendered into a
 # ConfigMap. The same targets become the RBAC Role's resourceNames, so the policy and the cluster
 # cannot disagree; in read-only mode the Role grants no write verbs at all.
@@ -52,6 +59,35 @@ scope:
 
   dry_run_first: true
   recovery_timeout_seconds: 120
+  recovery:
+    # The floor above is how long to wait when nothing shows progress. While an alert's signal
+    # moves toward its target the agent keeps waiting, up to max_seconds. Shorter windows than the
+    # alerts' own show progress sooner. A timeout with no harm leaves the action in place.
+    max_seconds: 900
+    hold_seconds: 60
+    signals:
+      SettlementLagGrowing:
+        promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})'
+        direction: down
+        target: 200
+      SettlementDeadLetters:
+        # the alert is increase(...[5m]) > 5, so it fires ~5 min past the last dead letter;
+        # the 1m rate at 0 says the fix worked long before that
+        promql: 'sum(rate(settlement_dlt_messages_total[1m]))'
+        direction: down
+        target: 0
+      SettlementFallingBehind:
+        promql: 'sum(rate(settlement_orders_settled_total[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",method="POST",status="201"}[1m])), 0.001)'
+        direction: up
+        target: 0.5
+      OrderApiErrors:
+        promql: 'sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",status=~"5.."}[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders"}[1m])), 0.001)'
+        direction: down
+        target: 0.05
+      OrderApiSlow:
+        promql: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[1m])))'
+        direction: down
+        target: 1
   approval_timeout_seconds: 600
 
 resources:

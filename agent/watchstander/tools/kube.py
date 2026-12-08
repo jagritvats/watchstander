@@ -33,8 +33,18 @@ _NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 Runner = Callable[[list[str]], tuple[int, str, str]]
 
 
+_KUBECTL_TIMEOUT = re.compile(r"^--timeout=(\d+)s$")
+
+
 def _run(args: list[str]) -> tuple[int, str, str]:
-    done = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603
+    """Run kubectl. The process may run as long as its own --timeout asks (rollout status waits
+    up to 300 s), plus a margin; a process timeout comes back as exit 124, not an exception."""
+    waits = [int(m.group(1)) for a in args if (m := _KUBECTL_TIMEOUT.match(a))]
+    limit = max([60, *(w + 30 for w in waits)])
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=limit, check=False)  # noqa: S603
+    except subprocess.TimeoutExpired:
+        return 124, "", f"kubectl did not finish within {limit}s"
     return done.returncode, done.stdout, done.stderr
 
 

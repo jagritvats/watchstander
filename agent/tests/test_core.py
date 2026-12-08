@@ -158,7 +158,9 @@ def test_executor_maps_actions_to_kubectl_and_waits_for_rollout():
     calls = []
     ex = KubeExecutor(run=lambda a: (calls.append(a[5:]), (0, "", ""))[1])
     ex(_proposal("rollback-deployment"))
-    ex(_proposal("scale-deployment"))
+    scale = _proposal("scale-deployment")
+    scale.params = {"replicas": 2}
+    ex(scale)
     assert calls == [
         ["get", "deployment/settlement-worker", "-o", _REVISION],
         ["rollout", "undo", "deployment/settlement-worker"],

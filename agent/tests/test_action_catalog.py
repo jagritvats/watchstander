@@ -271,10 +271,16 @@ def test_pause_traffic_and_hpa_bounds_execute_and_roll_back():
         }
     )
 
+    replicas = [3]
+
     def fake_run(cmd: list[str]) -> tuple[int, str, str]:
         calls.append(cmd)
+        if "scale" in cmd:
+            for arg in cmd:
+                if arg.startswith("--replicas="):
+                    replicas[0] = int(arg.split("=", 1)[1])
         if "jsonpath={.spec.replicas}" in cmd:
-            return 0, "3\n", ""
+            return 0, f"{replicas[0]}\n", ""
         if "horizontalpodautoscaler/pricing-hpa" in cmd and "json" in cmd:
             return 0, json.dumps({"spec": {"minReplicas": 2, "maxReplicas": 6}}), ""
         return 0, "", ""

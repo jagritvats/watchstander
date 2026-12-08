@@ -10,7 +10,7 @@ sustain_seconds: 15
 revert:
   - type: set-env
     deployment: settlement-worker
-    env: {BUILD_ID: "baseline"}
+    unset: [BUILD_ID]
 revert_restart: [settlement-worker]
 expected_alerts: [SettlementDeadLetters, SettlementFallingBehind, SettlementLagGrowing]
 ground_truth:

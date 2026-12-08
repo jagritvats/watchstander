@@ -1,0 +1,46 @@
+13:25:12 ==== scenario R1
+13:25:12 waiting for quiet; firing: ['OrderApiErrors', 'OrderApiSlow', 'PodRestarting']
+13:25:32 waiting for quiet; firing: ['PodRestarting']
+13:25:52 waiting for quiet; firing: ['PodRestarting']
+13:26:12 waiting for quiet; firing: ['PodRestarting']
+13:26:32 waiting for quiet; firing: ['PodRestarting']
+13:26:52 waiting for quiet; firing: ['PodRestarting']
+13:27:12 waiting for quiet; firing: ['PodRestarting']
+13:27:32 waiting for quiet; firing: ['PodRestarting']
+13:27:52 waiting for quiet; firing: ['PodRestarting']
+13:28:12 waiting for quiet; firing: ['PodRestarting']
+13:28:32 waiting for quiet; firing: ['PodRestarting']
+13:28:52 waiting for quiet; firing: ['PodRestarting']
+13:29:12 waiting for quiet; firing: ['PodRestarting']
+13:29:32 waiting for quiet; firing: ['PodRestarting']
+13:29:52 waiting for quiet; firing: ['PodRestarting']
+13:30:12 waiting for quiet; firing: ['PodRestarting']
+13:30:32 waiting for quiet; firing: ['PodRestarting']
+13:30:52 waiting for quiet; firing: ['PodRestarting']
+13:31:12 waiting for quiet; firing: ['PodRestarting']
+13:31:32 waiting for quiet; firing: ['PodRestarting']
+13:31:52 waiting for quiet; firing: ['PodRestarting']
+13:32:12 waiting for quiet; firing: ['PodRestarting']
+13:32:32 quiet: no page firing
+13:32:32 injecting postgres-latency
+13:34:03 paged: OrderApiErrors (firing: ['OrderApiErrors'])
+13:34:03 webhook answered {'opened': ['inc-1'], 'refused': ['LedgerDown is not firing in Prometheus']}
+13:37:14 reverting postgres-latency
+13:37:15 R1-postgres-latency-right-fix: status=closed executed=True recovered=True rolled_back=False recovery={'recovered': True, 'harm': False, 'undo': False, 'reason': 'OrderApiErrors clear for 60s; signal 0', 'seconds': 185.7, 'signal': [0.9199999999999999, 0.0]}
+13:37:15 R1-postgres-latency-right-fix: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'tool.called', 'model.turn', 'incident.closed']
+13:37:15 ==== scenario R2
+13:37:15 quiet: no page firing
+13:37:15 injecting settlement-bad-config
+13:37:46 paged: SettlementDeadLetters (firing: ['SettlementDeadLetters'])
+13:37:46 webhook answered {'opened': ['inc-1'], 'refused': []}
+13:43:47 reverting settlement-bad-config
+13:43:47 R2-bad-config-rollback: status=closed executed=True recovered=True rolled_back=False recovery={'recovered': True, 'harm': False, 'undo': False, 'reason': 'SettlementDeadLetters clear for 60s; signal 0', 'seconds': 345.8, 'signal': [0.16727111111111112, 0.0]}
+13:43:47 R2-bad-config-rollback: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'tool.called', 'model.turn', 'incident.closed']
+13:43:47 ==== scenario R3
+13:43:47 quiet: no page firing
+13:43:47 injecting settlement-bad-config
+13:44:37 paged: SettlementDeadLetters (firing: ['SettlementDeadLetters'])
+13:44:37 webhook answered {'opened': ['inc-1'], 'refused': []}
+13:46:53 reverting settlement-bad-config
+13:46:53 R3-bad-config-wrong-fix: status=closed executed=True recovered=False rolled_back=False recovery={'recovered': False, 'harm': True, 'undo': True, 'reason': 'the recovery signal got worse after the action: 0.654 -> 1.47 (down is better)', 'seconds': 120.3, 'signal': [0.6544888888888888, 1.4666666666666666]}
+13:46:53 R3-bad-config-wrong-fix: events ['incident.opened', 'model.turn', 'tool.called', 'model.turn', 'tool.called', 'model.turn', 'diagnosis.drafted', 'tool.called', 'model.turn', 'action.proposed', 'action.decided', 'action.executed', 'recovery.checked', 'action.rollback_skipped', 'tool.called', 'model.turn', 'incident.closed']

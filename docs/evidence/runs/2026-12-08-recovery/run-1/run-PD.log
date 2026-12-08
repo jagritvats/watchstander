@@ -1,0 +1,8 @@
+13:24:50 ==== scenario P
+13:24:50 P SettlementLagGrowing: {'status': 'success', 'series': 1, 'value': '0'}
+13:24:50 P SettlementDeadLetters: {'status': 'success', 'series': 1, 'value': '0'}
+13:24:50 P SettlementFallingBehind: {'status': 'success', 'series': 1, 'value': '1.3106854444444447'}
+13:24:50 P OrderApiErrors: {'status': 'success', 'series': 1, 'value': '0'}
+13:24:50 P OrderApiSlow: {'status': 'success', 'series': 1, 'value': '0.005580840833102674'}
+13:24:50 ==== scenario D
+13:24:54 D patch deployments/settlement-worker=yes, update deployments/settlement-worker=no, patch deployments/loadgen/scale=yes, update deployments/loadgen/scale=yes, update deployments/ledger-service=no, delete deployments/ledger-service=no, get secrets=no

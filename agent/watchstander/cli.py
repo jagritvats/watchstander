@@ -159,6 +159,10 @@ def serve(
     knowledge: str = typer.Option(None, help="runbook/incident dirs (os.pathsep-joined)"),
     namespace: str = typer.Option(None, help="namespace the agent reads and acts in"),
     recovery_timeout: float = typer.Option(None, help="seconds to wait for the page to clear"),
+    alerts_token_env: str = typer.Option(
+        "WATCHSTANDER_ALERTS_TOKEN",
+        help="env var holding a bearer token the Alertmanager webhook must send (optional)",
+    ),
     approval_token_env: str = typer.Option(
         "WATCHSTANDER_APPROVAL_TOKEN", help="env var holding the bearer token for approvals"
     ),
@@ -196,7 +200,12 @@ def serve(
         effort=effort,
         allow_cloud=allow_cloud,
     )
-    service = build_service(chat, scope=scope, approval_token=token or None)
+    service = build_service(
+        chat,
+        scope=scope,
+        approval_token=token or None,
+        alerts_token=os.environ.get(alerts_token_env) or None,
+    )
     uvicorn.run(create_app(service), host=host, port=port)
 
 
@@ -256,6 +265,13 @@ def config_check(
         )
     console.print(f"rules: {', '.join(summary['rules']) or '(none)'}")
     console.print(f"readable kinds: {', '.join(scope.read.kinds)}")
+    r = scope.recovery
+    console.print(
+        f"recovery: floor {scope.recovery_timeout_seconds:.0f}s, up to {r.max_seconds:.0f}s while "
+        f"improving, hold {r.hold_seconds:.0f}s; "
+        f"{'undo' if r.undo_on_timeout else 'escalate, leave in place'} on a timeout"
+    )
+    console.print(f"recovery signals: {', '.join(sorted(r.signals)) or '(none: alert state only)'}")
     if gaps:
         console.print("[bold red]RBAC mismatches:[/bold red]")
         for g in gaps:
@@ -334,19 +350,16 @@ def build_service(
     store=None,
     notifier=None,
     image_tags_fn=None,
+    alerts_token: str | None = None,
+    verify_alerts: bool = True,
 ):
     """The service `serve` runs. In an acting mode every investigation gets an executor, a
     recovery check on its own page, and (through the executor) a rollback. One action history
     is shared by all incidents, so cooldowns and the one-action-per-target lock see them all."""
-    from .act import (
-        AlertRecoveryChecker,
-        KubeExecutor,
-        RbacMismatchError,
-        check_rbac,
-        firing_pages,
-    )
-    from .api import Service
+    from .act import KubeExecutor, RbacMismatchError, check_rbac, firing_pages
+    from .api import Service, prometheus_verifier
     from .notify import Notifier
+    from .recovery import ProgressRecoveryChecker
     from .rules import ActionHistory, Policy
     from .store import StateStore
     from .tools import Signals
@@ -397,10 +410,11 @@ def build_service(
             events=events,
             approver=approver,
             executor=make_executor() if acting else None,
-            recovery_check=AlertRecoveryChecker(
+            recovery_check=ProgressRecoveryChecker(
                 signals,
                 incident.alert,
-                timeout_seconds=scope.recovery_timeout_seconds,
+                scope.recovery,
+                floor_seconds=scope.recovery_timeout_seconds,
                 initial_firing=firing_pages(signals),
             )
             if acting
@@ -411,6 +425,9 @@ def build_service(
             incident_id=incident.id,
         )
 
+    def fetch_alerts() -> list[dict]:
+        return signals._get(f"{signals.prometheus}/api/v1/alerts", {})["data"]["alerts"]
+
     return Service(
         factory,
         approval_token=approval_token,
@@ -420,4 +437,7 @@ def build_service(
         notifier=notifier,
         draft_inbox_dir=scope.draft_inbox_dir,
         image_tags_fn=tags_fn,
+        verify=prometheus_verifier(fetch_alerts, scope.dedup_labels) if verify_alerts else None,
+        alerts_token=alerts_token,
+        max_open_incidents=scope.max_open_incidents,
     )
