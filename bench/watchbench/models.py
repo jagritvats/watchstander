@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .vocab import COMPONENTS, MECHANISMS
 
@@ -40,7 +40,15 @@ class SetEnvStep(_Strict):
 
     type: Literal["set-env"] = "set-env"
     deployment: str
-    env: dict[str, str]
+    env: dict[str, str] = {}
+    #: Variables to remove, so a revert leaves the pod template as the chart rendered it.
+    unset: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _something(self) -> SetEnvStep:
+        if not self.env and not self.unset:
+            raise ValueError("set-env needs env or unset")
+        return self
 
 
 class ScaleStep(_Strict):

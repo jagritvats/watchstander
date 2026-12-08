@@ -7,6 +7,7 @@ series), because raw dumps burn tokens without adding evidence.
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,6 +21,9 @@ NOISY_LABELS = {"endpoint", "instance", "prometheus", "job", "service", "contain
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name) or default
+
+
+_TRACE_ID = re.compile(r"^(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{32})$")
 
 
 @dataclass
@@ -158,6 +162,9 @@ class Signals:
         )
 
     def trace(self, trace_id: str) -> str:
+        # it goes into a URL path: an id only, never "../" or "?" reaching another endpoint
+        if not _TRACE_ID.match(trace_id):
+            raise ValueError(f"not a trace id (16 or 32 hex digits): {trace_id[:40]!r}")
         data = self._get(f"{self.tempo}/api/traces/{trace_id}", {})
         batches = (
             data.get("batches")

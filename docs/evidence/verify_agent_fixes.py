@@ -37,6 +37,7 @@ from watchstander.api import create_app
 from watchstander.cli import build_service
 from watchstander.llm.base import ScriptedModel, ToolCall, Turn, Usage
 from watchstander.loop import Proposal
+from watchstander.scope import parse_scope
 from watchstander.tools import Signals
 
 REPO = Path(__file__).resolve().parents[2]
@@ -190,16 +191,21 @@ def run_incident(
     alert, labels = inject_and_wait_for_page(e, "postgres-latency")
     record: dict[str, Any] = {"scenario": name, "mode": mode, "target": target, "page": alert}
     record["revision_before"] = revision(target)
+    scope = parse_scope(
+        {
+            "namespace": "shop",
+            "mode": mode,
+            "recovery_timeout_seconds": recovery_timeout,
+            "read": {"knowledge": []},
+            "budget": {"max_usd": "0.01"},
+        }
+    )
     service = build_service(
         ScriptedModel(script(target, "postgres", "slow-dependency")),
-        mode=mode,
-        namespace="shop",
-        knowledge="",
-        max_usd="0.01",
-        recovery_timeout=recovery_timeout,
+        scope=scope,
         approval_token=TOKEN,
         signals=Signals(),
-        executor_factory=lambda: KubeExecutor(context=CTX, namespace="shop"),
+        executor_factory=lambda: KubeExecutor(context=CTX, namespace="shop", scope=scope),
     )
     try:
         with Server(service) as base, httpx.Client(base_url=base, timeout=30) as http:

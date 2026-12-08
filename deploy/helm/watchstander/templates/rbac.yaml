@@ -7,7 +7,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: watchstander
-  namespace: {{ .Values.targetNamespace }}
+  namespace: {{ .Values.scope.namespace }}
 rules:
   # Read what an on-call engineer reads. No secrets.
   - apiGroups: [""]
@@ -22,17 +22,39 @@ rules:
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
     verbs: [get, list]
-  # Act: restart, roll back and scale, on the named deployments only.
+  {{- if ne .Values.scope.mode "read-only" }}
+  {{- $writable := list }}
+  {{- range .Values.scope.targets }}
+  {{- if ne (default "" .mode) "read-only" }}
+  {{- $writable = append $writable .name }}
+  {{- end }}
+  {{- end }}
+  {{- if $writable }}
+  # Act: restart and roll back (both a patch), on the scope's writable targets only. No update:
+  # nothing the executor runs replaces a whole Deployment.
   - apiGroups: [apps]
-    resources: [deployments, deployments/scale]
-    resourceNames: {{ toJson .Values.actionableDeployments }}
+    resources: [deployments]
+    resourceNames:
+      {{- range $writable }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [patch]
+  # Scale: the scale subresource only (kubectl scale may PUT it).
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    resourceNames:
+      {{- range $writable }}
+      - {{ . | quote }}
+      {{- end }}
     verbs: [patch, update]
+  {{- end }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: watchstander
-  namespace: {{ .Values.targetNamespace }}
+  namespace: {{ .Values.scope.namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

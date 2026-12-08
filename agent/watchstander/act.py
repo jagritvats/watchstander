@@ -14,12 +14,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .loop import NothingToRollBack, Proposal
-from .policy import CATALOG, TARGETS
+from .loop import NothingToRollBack, Proposal, StillConverging
+from .policy import CATALOG
+from .scope import DEFAULT_SCOPE, Scope
 from .tools.kube import Runner, _default_context, _run, kubectl_base, name_ok
 from .tools.signals import Signals
 
-MAX_REPLICAS = 6
 #: The kinds this executor can carry out. The policy denies the rest, so no one approves them.
 SUPPORTED = frozenset({"rollout-restart", "rollback-deployment", "scale-deployment"})
 _REVISION = r"jsonpath={.metadata.annotations.deployment\.kubernetes\.io/revision}"
@@ -30,17 +30,36 @@ class KubeExecutor:
     context: str = field(default_factory=_default_context)
     namespace: str = "shop"
     run: Runner = field(default=_run)
-    #: For scale-deployment, the replica count to set (the agent proposes; a human approves).
-    replicas: int = 2
+    #: For scale-deployment without a proposed count. None (the default) refuses: a scale with no
+    #: count is ambiguous, and a fixed default can cut capacity in the middle of an incident.
+    replicas: int | None = None
     supported: frozenset[str] = SUPPORTED
-    _previous_replicas: dict[str, int] = field(default_factory=dict, repr=False)
+    #: Re-checked here (defence in depth): only the scope's targets, never tier 3.
+    scope: Scope = DEFAULT_SCOPE
+    #: target -> (replicas before the scale, replicas the agent set)
+    _previous_replicas: dict[str, tuple[int, int]] = field(default_factory=dict, repr=False)
     #: target -> (revision before the rollback, revision it produced)
     _revisions: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
 
     def _guard(self, p: Proposal, what: str) -> str:
-        if CATALOG.get(p.kind, 99) >= 3 or p.target is None or p.target not in TARGETS:
+        t = self.scope.target(p.target)
+        tier = max(CATALOG.get(p.kind, 99), self.scope.tier_of(p.kind))
+        if tier >= 3 or t is None or not t.allows(p.kind):
             raise PermissionError(f"refusing {what}{p.kind} on {p.target}")
-        return f"deployment/{name_ok(p.target)}"
+        return f"deployment/{name_ok(t.name)}"
+
+    def _replicas(self, p: Proposal) -> int:
+        bounds = self.scope.target(p.target).replicas  # type: ignore[union-attr]
+        wanted = p.params.get("replicas", self.replicas)
+        if wanted is None:
+            raise ValueError(f"scale-deployment on {p.target} needs a replica count")
+        return max(bounds.min, min(int(wanted), bounds.max))
+
+    def _wait(self, dep: str, what: str) -> None:
+        try:
+            self._k("rollout", "status", dep, "--timeout=300s")
+        except RuntimeError as e:
+            raise StillConverging(f"{what} applied; rollout not finished: {e}") from e
 
     def __call__(self, p: Proposal) -> None:
         dep = self._guard(p, "")
@@ -49,22 +68,22 @@ class KubeExecutor:
         elif p.kind == "rollback-deployment":
             before = self._revision(dep)
             self._k("rollout", "undo", dep)
-            self._k("rollout", "status", dep, "--timeout=300s")
-            after = self._revision(dep)
-            if before and after:
-                self._revisions[p.target] = (before, after)  # type: ignore[index]
+            try:
+                self._wait(dep, "rollback")
+            finally:  # record the revisions even when the rollout is slow, so it can be undone
+                after = self._revision(dep)
+                if before and after:
+                    self._revisions[p.target] = (before, after)  # type: ignore[index]
             return
         elif p.kind == "scale-deployment":
-            try:
-                prev = int(self._k_out("get", dep, "-o", "jsonpath={.spec.replicas}"))
-            except (RuntimeError, ValueError):
-                prev = None
-            if prev is not None and prev >= 0:
-                self._previous_replicas[p.target] = prev  # type: ignore[index]
-            self._k("scale", dep, f"--replicas={max(0, min(self.replicas, MAX_REPLICAS))}")
+            n = self._replicas(p)
+            prev = self._spec_replicas(dep)
+            self._k("scale", dep, f"--replicas={n}")
+            if prev is not None:
+                self._previous_replicas[p.target] = (prev, n)  # type: ignore[index]
         else:
             raise NotImplementedError(f"no executor for {p.kind}")
-        self._k("rollout", "status", dep, "--timeout=300s")
+        self._wait(dep, p.kind)
 
     def rollback(self, p: Proposal) -> None:
         dep = self._guard(p, "rollback of ")
@@ -83,13 +102,28 @@ class KubeExecutor:
                 )
             self._k("rollout", "undo", dep, f"--to-revision={before}")
         elif p.kind == "scale-deployment":
-            prev = self._previous_replicas.get(p.target)  # type: ignore[arg-type]
-            if prev is None:
+            recorded = self._previous_replicas.get(p.target)  # type: ignore[arg-type]
+            if recorded is None:
                 raise RuntimeError(f"no previous replica count recorded for {p.target}")
+            prev, set_to = recorded
+            now = self._spec_replicas(dep)
+            if now != set_to:
+                raise RuntimeError(
+                    f"{p.target} has {now if now is not None else '?'} replicas, not the "
+                    f"{set_to} the agent set: someone (or an autoscaler) changed it since, so "
+                    "the agent leaves it alone"
+                )
             self._k("scale", dep, f"--replicas={prev}")
         else:
             raise NotImplementedError(f"no rollback for {p.kind}")
         self._k("rollout", "status", dep, "--timeout=300s")
+
+    def _spec_replicas(self, dep: str) -> int | None:
+        try:
+            n = int(self._k_out("get", dep, "-o", "jsonpath={.spec.replicas}"))
+        except (RuntimeError, ValueError):
+            return None
+        return n if n >= 0 else None
 
     def _revision(self, dep: str) -> str:
         try:

@@ -1,0 +1,16 @@
+{"seq": 1, "ts": 1796717043.62, "kind": "incident.opened", "alert": "OrderApiErrors", "labels": {"alertname": "OrderApiErrors", "service": "ledger-service", "severity": "page", "summary": "More than 5% of order requests are failing."}}
+{"seq": 2, "ts": 1796717043.62, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["prom_query"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 3, "ts": 1796717043.623, "kind": "tool.called", "tool": "prom_query", "input": {"promql": "ALERTS{alertstate=\"firing\",severity=\"page\"}"}, "evidence": "E1", "chars": 77}
+{"seq": 4, "ts": 1796717043.623, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["k8s_get"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 5, "ts": 1796717043.878, "kind": "tool.called", "tool": "k8s_get", "input": {"kind": "pods"}, "evidence": "E2", "chars": 1789}
+{"seq": 6, "ts": 1796717043.879, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["submit_diagnosis"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 7, "ts": 1796717043.879, "kind": "diagnosis.drafted", "component": "postgres", "mechanism": "slow-dependency", "evidence": ["E1", "E2"]}
+{"seq": 8, "ts": 1796717043.879, "kind": "tool.called", "tool": "submit_diagnosis", "input": {"component": "postgres", "mechanism": "slow-dependency", "summary": "scripted live check", "evidence_ids": ["E1", "E2"]}, "evidence": null, "chars": 18}
+{"seq": 9, "ts": 1796717043.879, "kind": "model.turn", "model": "scripted", "stop": "tool", "tools": ["propose_action"], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 10, "ts": 1796717043.879, "kind": "action.proposed", "action": "rollout-restart", "target": "postgres-proxy", "tier": 1, "reason": "scripted live check"}
+{"seq": 11, "ts": 1796717043.879, "kind": "action.decided", "action": "rollout-restart", "target": "postgres-proxy", "decision": "allow", "approved": true, "approved_by": null}
+{"seq": 12, "ts": 1796717046.209, "kind": "action.executed", "action": "rollout-restart", "target": "postgres-proxy"}
+{"seq": 13, "ts": 1796717231.889, "kind": "recovery.checked", "action": "rollout-restart", "target": "postgres-proxy", "recovered": true, "harm": false, "undo": false, "reason": "OrderApiErrors clear for 60s; signal 0", "seconds": 185.7, "signal_start": 0.9199999999999999, "signal_end": 0.0}
+{"seq": 14, "ts": 1796717231.889, "kind": "tool.called", "tool": "propose_action", "input": {"kind": "rollout-restart", "target": "postgres-proxy", "reason": "scripted live check", "evidence_ids": ["E1"]}, "evidence": null, "chars": 102}
+{"seq": 15, "ts": 1796717231.89, "kind": "model.turn", "model": "scripted", "stop": "end", "tools": [], "input_tokens": 0, "cache_read": 0, "output_tokens": 0, "micros": 0, "detail": ""}
+{"seq": 16, "ts": 1796717231.89, "kind": "incident.closed", "stopped_by": "done", "budget": {"usd": "$0.000000", "usd_cap": "$0.010000", "tokens": 0, "tool_calls": 4, "wall_s": 0.3}}

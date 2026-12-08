@@ -55,3 +55,27 @@ def test_recovery_queries_only_use_metrics_the_system_exports():
             )
             for n in names - {"vector"}:
                 assert n.startswith(known_prefixes), f"{f.id}: unknown metric {n}"
+
+
+def test_recovery_queries_filter_on_container_names_the_chart_uses():
+    # a filter on a container that does not exist matches nothing, and `or vector(0)` then
+    # passes the check whatever the agent did (ledger-memory-leak filtered on "ledger-service")
+    apps = (ROOT / "deploy/helm/shop/templates/apps.yaml").read_text(encoding="utf-8")
+    containers = set(re.findall(r"- name: (\S+)\n\s+image:", apps))
+    assert containers, "no containers found in the chart"
+    for f in FAULTS.values():
+        for c in f.recovery:
+            for name in re.findall(r'container="([^"]+)"', c.promql):
+                assert name in containers, f"{f.id}: no container named {name!r} ({containers})"
+
+
+def test_reverts_unset_what_the_inject_set_rather_than_leaving_a_value_behind():
+    for f in FAULTS.values():
+        injected = {k for s in f.inject if getattr(s, "type", "") == "set-env" for k in s.env}
+        for s in f.revert:
+            if getattr(s, "type", "") != "set-env":
+                continue
+            placeholders = {k for k in injected & set(s.env) if s.env[k] == "baseline"}
+            assert not placeholders, (
+                f"{f.id}: revert sets {placeholders} to 'baseline'; unset it instead"
+            )

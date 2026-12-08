@@ -7,7 +7,8 @@ When a page fires, watchstander investigates the way a good SRE does: it reads m
 traces, Kubernetes state and deploy history, cites the evidence behind every claim, names the
 broken component and why, and proposes a fix. A deterministic policy, not the model, decides
 whether that fix may run, and anything with a wide blast radius waits for a person to approve it.
-Afterwards it checks that the system really recovered, and rolls its own change back if not.
+Afterwards it checks that the system really recovered, waiting as long as things keep improving,
+and rolls its own change back only if there is evidence it made things worse.
 
 **watchbench** is the fault-injection benchmark that grades it, and any other on-call agent
 (Claude Code, Codex CLI and HolmesGPT adapters included), on a real Kafka + Postgres + Redis
@@ -107,10 +108,19 @@ hand-built root-cause workflows. The engineering goes into what surrounds the mo
   blast-radius tiers: read-only, scoped and reversible (restart, rollback), wide (scale, config;
   needs a human), irreversible (purge or delete topics; forbidden). It is table-tested and
   mutation-tested: each one-token bug planted in it (a flipped tier, a dropped check) fails a test.
-- **Verify, then roll back.** After acting, the agent checks the alert actually cleared (and
-  that no new page started) and undoes its own change if it did not: back to the exact revision
-  it recorded, never past someone else's rollout. A restart changes no spec, so a failed restart
-  is escalated rather than "undone".
+- **Configurable scope, extensible policy.** One scope file says which deployments the agent
+  may change, with which actions, in which mode, within what limits, and what it is told about
+  the system. Configuration can only narrow the code's ceilings, never widen them. On top of the
+  core, a rules layer adds per-incident caps, cooldowns, change freezes, declarative rules and
+  your own Python rules, and a rule can only ever restrict. See [`docs/scope.md`](docs/scope.md).
+- **Verify, then roll back only on harm.** After acting, the agent watches the page and, where
+  configured, a progress signal for it (consumer lag, error ratio, p95). It keeps waiting while the
+  signal moves toward its target, and calls it recovered only once the page has stayed clear for a
+  hold period, so a flap is not a recovery and a draining backlog is not a failure. A new page, or
+  the signal clearly worse once a rollout's own churn has settled, undoes the change: back to the
+  exact revision it recorded, never past someone else's rollout. A plain timeout leaves the change
+  in place and escalates with the progress so far. A restart changes no spec, so it is escalated
+  rather than "undone". See [`docs/scope.md`](docs/scope.md#verifying-recovery).
 - **Hard budget.** A reserve-then-reconcile budget caps dollars (integer micro-dollars, never
   floats), tokens, tool calls and wall-clock time.
 - **Record and replay.** Model turns are cached by request hash, so a recorded benchmark run
@@ -118,8 +128,8 @@ hand-built root-cause workflows. The engineering goes into what surrounds the mo
 - **Same tools over MCP.** The read-only toolset is also an MCP server, which is how Claude Code
   is benchmarked on equal terms.
 - **Least privilege in the cluster.** As a service it takes Alertmanager webhooks and serves an
-  approval page; its RBAC can read and can patch only the deployments the policy lists (a test
-  keeps the two lists equal). Answering an approval needs a bearer token, and who answered is
+  approval page; its RBAC can read and can patch only the scope's targets (the chart renders
+  the Role from the same scope; in read-only mode it grants no write verbs). Answering an approval needs a bearer token, and who answered is
   recorded.
 
 Models: Claude through the Anthropic SDK (default), Gemini, OpenCode Go, and any
@@ -228,7 +238,9 @@ see its README for cost and teardown.
 | Path | What |
 |---|---|
 | `apps/` | The system under test: `ledger-service`, `settlement-worker` (Java), `pricing-api` (Python), `fault-kit` |
-| `agent/` | `watchstander`: loop, tools, policy, budget, evidence ledger, replay, API, MCP server |
+| `agent/` | `watchstander`: loop, tools, scope, policy and rules, budget, evidence ledger, replay, API, MCP server |
+| `examples/scope/` | Scope files: the demo, a generic starting point, a strict production setup ([`docs/scope.md`](docs/scope.md)) |
+| `docs/roadmap.md` | What comes next, and in what order |
 | `bench/` | `watchbench`: fault specs (`bench/faults/`), runner, scoring, baselines, report, replay site |
 | `runbooks/` | The team's runbooks and past incidents the agent can search |
 | `deploy/` | k3d, Helm (shop and agent charts), Argo CD app of apps, Terraform for EKS |

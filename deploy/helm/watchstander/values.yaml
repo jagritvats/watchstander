@@ -3,9 +3,6 @@ image:
   tag: dev
   pullPolicy: IfNotPresent
 
-# Namespace the agent investigates and may act in.
-targetNamespace: shop
-
 model:
   provider: anthropic        # anthropic | openai-compat
   name: claude-opus-5-5
@@ -16,12 +13,6 @@ model:
   # Secret with key ANTHROPIC_API_KEY (or OPENAI_COMPAT_API_KEY); created out of band, never in git.
   apiKeySecret: ""
 
-# read-only | approve-all | auto-tier1 (see agent/watchstander/policy.py)
-mode: approve-all
-maxUsdPerIncident: "1.00"
-# Seconds the page has to clear after an action before the agent rolls its change back.
-recoveryTimeoutSeconds: 120
-
 approvals:
   # Answering an approval needs this bearer token. Empty: the chart creates a Secret
   # "<release>-approvals" with a random token and keeps it across upgrades. Read it with
@@ -29,17 +20,74 @@ approvals:
   # Or name an existing Secret with key "token".
   tokenSecret: ""
 
-# The deployments the agent may restart, roll back or scale. Must equal policy.TARGETS (a test
-# checks): RBAC is a second lock behind the policy, so a policy bug still cannot touch anything
-# else, and a target missing here is a fix the policy allows that the cluster then refuses.
-actionableDeployments:
-  - ledger-service
-  - settlement-worker
-  - pricing-api
-  - redis-proxy
-  - postgres-proxy
-  - loadgen
-  - loadgen-spike
+alerts:
+  # Every webhook is checked against Prometheus before an incident opens, and the investigation
+  # uses Prometheus's labels, not the request's. To also require a bearer token on the webhook,
+  # name a Secret with key "token" here and give Alertmanager the same token
+  # (receivers[].webhook_configs[].http_config.authorization.credentials).
+  tokenSecret: ""
+
+# What the agent may look at and change: the scope file (docs/scope.md), rendered into a
+# ConfigMap. The same targets become the RBAC Role's resourceNames, so the policy and the cluster
+# cannot disagree; in read-only mode the Role grants no write verbs at all.
+#   uv run watchstander config check --config examples/scope/shop.yaml
+scope:
+  version: 1
+  namespace: shop
+  mode: approve-all            # read-only | approve-all | auto-tier1
+
+  targets:
+    - name: ledger-service
+    - name: settlement-worker
+    - name: pricing-api
+    - name: redis-proxy
+    - name: postgres-proxy
+    - name: loadgen
+      actions: [rollout-restart, scale-deployment]
+      replicas: {min: 0, max: 2}
+    - name: loadgen-spike
+      actions: [rollout-restart, scale-deployment]
+      replicas: {min: 0, max: 2}
+
+  policy:
+    limits:
+      max_actions_per_incident: 3
+      cooldown_seconds: 600
+
+  read:
+    knowledge: [/app/runbooks]
+
+  recovery_timeout_seconds: 120
+  recovery:
+    # The floor above is how long to wait when nothing shows progress. While an alert's signal
+    # moves toward its target the agent keeps waiting, up to max_seconds. Shorter windows than the
+    # alerts' own show progress sooner. A timeout with no harm leaves the action in place.
+    max_seconds: 900
+    hold_seconds: 60
+    signals:
+      SettlementLagGrowing:
+        promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})'
+        direction: down
+        target: 200
+      SettlementDeadLetters:
+        # the alert is increase(...[5m]) > 5, so it fires ~5 min past the last dead letter;
+        # the 1m rate at 0 says the fix worked long before that
+        promql: 'sum(rate(settlement_dlt_messages_total[1m]))'
+        direction: down
+        target: 0
+      SettlementFallingBehind:
+        promql: 'sum(rate(settlement_orders_settled_total[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",method="POST",status="201"}[1m])), 0.001)'
+        direction: up
+        target: 0.5
+      OrderApiErrors:
+        promql: 'sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",status=~"5.."}[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders"}[1m])), 0.001)'
+        direction: down
+        target: 0.05
+      OrderApiSlow:
+        promql: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[1m])))'
+        direction: down
+        target: 1
+  approval_timeout_seconds: 600
 
 resources:
   requests: {cpu: 50m, memory: 128Mi}

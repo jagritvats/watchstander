@@ -102,6 +102,7 @@ class LiveEnvironment:
                 r.raise_for_status()
             case SetEnvStep():
                 pairs = [f"{k}={v}" for k, v in step.env.items()]
+                pairs += [f"{k}-" for k in step.unset]
                 self._kubectl("set", "env", f"deployment/{step.deployment}", *pairs)
             case ScaleStep():
                 self._kubectl(

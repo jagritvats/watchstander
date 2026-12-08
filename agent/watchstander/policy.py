@@ -16,12 +16,22 @@ Any other mode string is a configuration error and denies everything.
 
 A kind the attached executor cannot perform is denied too, so nobody is asked to approve an
 action that would only fail (`executable`; None means the caller did not say, as in the bench).
+
+Scope (`watchstander.scope`): which targets exist, which kinds are on, per-target kinds and a
+per-target mode come from a validated file. The scope can only narrow this module's ceilings:
+an effective tier is max(built-in, configured), tier 3 is denied before the scope is consulted,
+and a target mode can only be stricter. Without a scope, `DEFAULT_SCOPE` gives the rules below
+exactly. Further restrictions (limits, cooldowns, freezes, your own rules) are layered on top in
+`watchstander.rules`; they can turn an allow into needs-approval or deny, never the reverse.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from watchstander.scope import Scope
 
 Mode = Literal["read-only", "approve-all", "auto-tier1"]
 MODES: tuple[str, ...] = ("read-only", "approve-all", "auto-tier1")
@@ -40,7 +50,7 @@ CATALOG: dict[str, int] = {
     "delete-pod-data": 3,
 }
 
-#: What the agent may act on at all. Infrastructure it does not own is out of reach.
+#: The default scope's targets (the shop demo). A scope file replaces this list.
 TARGETS = frozenset(
     {
         "ledger-service",
@@ -62,15 +72,30 @@ class Verdict:
 
 
 def decide(
-    kind: str, target: str | None, mode: Mode, executable: frozenset[str] | None = None
+    kind: str,
+    target: str | None,
+    mode: Mode,
+    executable: frozenset[str] | None = None,
+    scope: Scope | None = None,
 ) -> Verdict:
-    tier = CATALOG.get(kind)
-    if tier is None:
+    if scope is None:
+        from watchstander.scope import DEFAULT_SCOPE as scope
+    from watchstander.scope import narrower
+
+    base = CATALOG.get(kind)
+    if base is None:
         return Verdict("deny", 0, f"{kind!r} is not in the action catalog")
+    tier = max(base, scope.tier_of(kind))  # a scope may raise a tier, never lower it
     if tier >= 3:
         return Verdict("deny", tier, f"{kind} is irreversible; only a human does that, by hand")
-    if target not in TARGETS:
+    if not scope.enabled(kind):
+        return Verdict("deny", tier, f"{kind} is switched off in this scope")
+    t = scope.target(target)
+    if t is None:
         return Verdict("deny", tier, f"target {target!r} is not something the agent may change")
+    if not t.allows(kind):
+        return Verdict("deny", tier, f"{kind} is not allowed on {target} in this scope")
+    mode = narrower(mode, t.mode)  # type: ignore[assignment]
     if mode not in MODES:
         return Verdict("deny", tier, f"unknown mode {mode!r}: nothing executes")
     if mode == "read-only":

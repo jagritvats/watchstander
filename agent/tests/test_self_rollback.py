@@ -342,75 +342,125 @@ def test_an_unknown_mode_is_refused_up_front():
         Investigator(ScriptedModel([]), [], budget=Budget(max_micros=1), mode="readonly")  # type: ignore[arg-type]
 
 
-def test_kube_executor_scale_captures_and_restores_previous_replicas():
-    calls: list[list[str]] = []
+class FakeScaled:
+    """A deployment's replica count that `kubectl scale` really changes."""
 
-    def fake_run(cmd: list[str]) -> tuple[int, str, str]:
-        calls.append(cmd)
-        if "get" in cmd and "jsonpath={.spec.replicas}" in cmd:
-            return 0, "3\n", ""
+    def __init__(self, replicas: int) -> None:
+        self.replicas = replicas
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd: list[str]) -> tuple[int, str, str]:
+        args = cmd[5:]
+        self.calls.append(args)
+        if args[0] == "get" and "jsonpath={.spec.replicas}" in args:
+            return 0, f"{self.replicas}\n", ""
+        if args[0] == "scale":
+            self.replicas = int(args[-1].split("=")[1])
         return 0, "", ""
 
-    ex = KubeExecutor(context="ctx", namespace="shop", run=fake_run, replicas=5)
-    p = _make_proposal("scale-deployment", "ledger-service")
-    ex(p)
-    ex.rollback(p)
 
-    assert calls == [
-        [
-            "kubectl",
-            "--context",
-            "ctx",
-            "-n",
-            "shop",
-            "get",
-            "deployment/ledger-service",
-            "-o",
-            "jsonpath={.spec.replicas}",
-        ],
-        [
-            "kubectl",
-            "--context",
-            "ctx",
-            "-n",
-            "shop",
-            "scale",
-            "deployment/ledger-service",
-            "--replicas=5",
-        ],
-        [
-            "kubectl",
-            "--context",
-            "ctx",
-            "-n",
-            "shop",
-            "rollout",
-            "status",
-            "deployment/ledger-service",
-            "--timeout=300s",
-        ],
-        [
-            "kubectl",
-            "--context",
-            "ctx",
-            "-n",
-            "shop",
-            "scale",
-            "deployment/ledger-service",
-            "--replicas=3",
-        ],
-        [
-            "kubectl",
-            "--context",
-            "ctx",
-            "-n",
-            "shop",
-            "rollout",
-            "status",
-            "deployment/ledger-service",
-            "--timeout=300s",
-        ],
+def _scale(target: str, n: int) -> Proposal:
+    p = _make_proposal("scale-deployment", target)
+    p.params = {"replicas": n}
+    return p
+
+
+def test_kube_executor_scale_captures_and_restores_previous_replicas():
+    dep = FakeScaled(3)
+    ex = KubeExecutor(context="ctx", namespace="shop", run=dep)
+    p = _scale("ledger-service", 5)
+    ex(p)
+    assert dep.replicas == 5
+    ex.rollback(p)
+    assert dep.replicas == 3
+    d = "deployment/ledger-service"
+    status = ["rollout", "status", d, "--timeout=300s"]
+    get = ["get", d, "-o", "jsonpath={.spec.replicas}"]
+    assert dep.calls == [
+        get,
+        ["scale", d, "--replicas=5"],
+        status,
+        get,
+        ["scale", d, "--replicas=3"],
+        status,
     ]
+
+
+def test_a_scale_without_a_count_is_refused_not_defaulted():
+    # a fixed default of 2 would cut a deployment at 6 replicas to 2 in the middle of an outage
+    dep = FakeScaled(6)
+    ex = KubeExecutor(context="ctx", namespace="shop", run=dep)
+    with pytest.raises(ValueError, match="needs a replica count"):
+        ex(_make_proposal("scale-deployment", "ledger-service"))
+    assert dep.replicas == 6 and not any(c[0] == "scale" for c in dep.calls)
+
+
+def test_a_scale_changed_since_by_someone_else_is_not_undone():
+    dep = FakeScaled(3)
+    ex = KubeExecutor(context="ctx", namespace="shop", run=dep)
+    p = _scale("ledger-service", 5)
+    ex(p)
+    dep.replicas = 8  # an autoscaler or a person moved it on
+    with pytest.raises(RuntimeError, match="changed it since"):
+        ex.rollback(p)
+    assert dep.replicas == 8
+
+
+def test_a_slow_rollout_is_applied_still_converging_and_can_be_undone():
+    from watchstander.loop import StillConverging
+
+    slow = FakeDeployment(revision=5)
+
+    def run(cmd):
+        if cmd[5:7] == ["rollout", "status"]:
+            return 124, "", "kubectl did not finish within 330s"
+        return slow(cmd)
+
+    ex = KubeExecutor(context="ctx", namespace="shop", run=run)
+    p = _make_proposal("rollback-deployment")
+    with pytest.raises(StillConverging, match="rollout not finished"):
+        ex(p)
+    assert ex._revisions["settlement-worker"] == ("5", "6")  # recorded despite the slow rollout
+
+
+def test_the_loop_treats_a_converging_action_as_executed_and_checks_recovery():
+    from watchstander.loop import StillConverging
+
+    def slow(p):
+        raise StillConverging("rollback applied; rollout not finished")
+
+    checked = []
+    events = EventLog()
+    Investigator(
+        ScriptedModel(_action_turns()),
+        fake_tools(),
+        budget=Budget(max_micros=10**9),
+        mode="auto-tier1",
+        events=events,
+        executor=slow,
+        recovery_check=lambda p: checked.append(p) or True,
+    ).run("Page", {})
+    assert checked and checked[0].executed
+    assert events.of_kind("action.executed")[0]["note"].startswith("rollback applied")
+    assert not events.of_kind("action.failed")
+
+
+def test_kubectl_runner_outlives_its_own_timeout_flag_and_reports_a_hang(monkeypatch):
+    import subprocess
+
+    from watchstander.tools import kube
+
+    seen = {}
+
+    def fake(args, **kw):
+        seen["timeout"] = kw["timeout"]
+        raise subprocess.TimeoutExpired(args, kw["timeout"])
+
+    monkeypatch.setattr(kube.subprocess, "run", fake)
+    rc, _, err = kube._run(["kubectl", "rollout", "status", "x", "--timeout=300s"])
+    assert seen["timeout"] == 330 and rc == 124 and "330s" in err
+    kube._run(["kubectl", "get", "pods"])
+    assert seen["timeout"] == 60
 
 
 def test_kube_executor_scale_rollback_errors_if_prior_replicas_unknown():

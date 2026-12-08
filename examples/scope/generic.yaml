@@ -1,0 +1,36 @@
+# A starting point for your own application: replace the system description, the components and
+# the targets. No Kafka tools, no Strimzi kinds.
+#   uv run watchstander config check --config examples/scope/generic.yaml
+version: 1
+namespace: storefront
+mode: approve-all
+
+system:
+  summary: an online storefront
+  description: |-
+    - web (Node.js): the storefront UI, calls api over HTTP.
+    - api (Go): REST API backed by Postgres (reached through pgbouncer) and a Redis cache.
+    - worker (Python, Celery): sends emails and processes refunds from a RabbitMQ queue.
+    Observability: Prometheus metrics, Loki logs (label app), Tempo traces.
+  components: [web, api, worker, postgres, redis, rabbitmq]
+
+targets:
+  - name: web
+  - name: api
+    replicas: {min: 3, max: 10}
+  - name: worker
+    actions: [rollout-restart, rollback-deployment]
+
+read:
+  kinds: [pods, deployments, replicasets, services, endpoints, events, configmaps]
+  kafka: false
+  knowledge: [runbooks]
+
+policy:
+  limits:
+    max_actions_per_incident: 3
+    cooldown_seconds: 600
+
+budget:
+  max_usd: "2.00"
+  max_tool_calls: 80

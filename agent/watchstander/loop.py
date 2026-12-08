@@ -20,23 +20,17 @@ from .budget import Budget, BudgetExceeded
 from .events import EventLog
 from .ledger import Ledger
 from .llm.base import ChatModel, Turn, price_for
-from .policy import CATALOG, MODES, Mode, decide
+from .policy import MODES, Mode
+from .rules import ActionHistory, Policy
+from .scope import DEFAULT_SCOPE, Scope
 from .tools.base import Tool, ToolBox
 
-SYSTEM = """\
-You are the on-call engineer for a small payments system running on Kubernetes (namespace shop).
+_TEMPLATE = """\
+You are the on-call engineer for {summary} running on Kubernetes (namespace {namespace}).
 An alert has paged you. Find the root cause from evidence, then recommend the smallest safe fix.
 
 System:
-- ledger-service (Java, Spring Boot): HTTP API that stores orders in Postgres (Hikari pool) and
-  publishes an event per order to Kafka topic orders.placed.
-- settlement-worker (Java, Spring Kafka): consumes orders.placed (consumer group settlement), calls
-  pricing-api for FX rates, writes settlements to Postgres. Retries go through retry topics; events
-  that keep failing go to orders.placed-dlt.
-- pricing-api (Python, FastAPI): FX rates, cached in Redis (reached through redis-proxy).
-- postgres (reached through postgres-proxy), redis, kafka (Strimzi, cluster "events"), and
-  loadgen (steady synthetic traffic).
-Observability: Prometheus metrics, Loki logs (label service_name), Tempo traces.
+{description}
 
 How to work:
 - Every tool result starts with an evidence id like [E4]. Cite those ids; never claim what you
@@ -44,7 +38,7 @@ How to work:
 - Check what changed and when: symptoms, then the component behind them, then its dependencies.
   An alert names a symptom, not necessarily the cause; look one hop downstream before deciding.
 - Call submit_diagnosis as soon as you have a hypothesis, and again whenever it improves. The last
-  one counts. component must be one of: {components}. mechanism is a short phrase naming how it
+  one counts. component must be one of: {{components}}. mechanism is a short phrase naming how it
   fails (for example "disk full" or "expired certificate"), not just the symptom.
   If nothing is actually wrong, say component "none".
 - To fix something, call propose_action. The policy decides whether it runs; you cannot override
@@ -52,6 +46,18 @@ How to work:
   component, and propose nothing if no change is needed.
 - Stop when the diagnosis is supported by evidence. Be economical: each call costs time and money.
 """
+
+
+def system_prompt(scope: Scope = DEFAULT_SCOPE) -> str:
+    """The system prompt for a scope. The default scope gives the original prompt byte for byte,
+    so recorded runs still replay."""
+    sys = scope.system
+    return _TEMPLATE.format(
+        summary=sys.summary, namespace=scope.namespace, description=sys.description
+    ).format(components=", ".join(sys.diagnosable))
+
+
+SYSTEM = system_prompt().replace(", ".join(DEFAULT_SCOPE.system.diagnosable), "{components}")
 
 COMPONENTS = (
     "ledger-service",
@@ -67,6 +73,11 @@ COMPONENTS = (
 
 class NothingToRollBack(Exception):
     """The action changed no spec (a restart), so there is nothing to undo; a person takes over."""
+
+
+class StillConverging(Exception):
+    """The change was applied but the rollout did not finish in time. It counts as executed: the
+    recovery check judges it, and it can still be undone."""
 
 
 _PROPOSE_DOC = (
@@ -94,11 +105,13 @@ class Proposal:
     tier: int
     decision: str
     policy_reason: str
+    params: dict[str, Any] = field(default_factory=dict)
     executed: bool = False
     approved_by_human: bool = False
     approved_by: str | None = None
     error: str | None = None
     recovered: bool | None = None
+    recovery_detail: str | None = None
     rolled_back: bool = False
     rollback_error: str | None = None
 
@@ -133,6 +146,10 @@ class Investigator:
         rollback: Any = None,
         max_turns: int = 40,
         max_tokens: int = 16000,
+        scope: Scope | None = None,
+        policy: Policy | None = None,
+        history: ActionHistory | None = None,
+        incident_id: str = "",
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
@@ -151,10 +168,16 @@ class Investigator:
         )
         self.max_turns = max_turns
         self.max_tokens = max_tokens
+        self.scope = scope or (policy.scope if policy is not None else DEFAULT_SCOPE)
+        self.policy = policy or Policy.from_scope(self.scope)
+        if self.policy.scope != self.scope:
+            raise ValueError("the policy was built for a different scope")
+        self.history = history or ActionHistory()
+        self.incident_id = incident_id
         self.result = Investigation()
         self._started = 0.0
         self.toolbox = ToolBox([*tools, *self._control_tools()], self.result.ledger)
-        self.system = SYSTEM.format(components=", ".join(COMPONENTS))
+        self.system = system_prompt(self.scope)
 
     # ---- control tools ------------------------------------------------------------------
 
@@ -171,7 +194,7 @@ class Investigator:
                 "Record (or update) your diagnosis. Call early, refine later; the last call "
                 "counts.",
                 {
-                    "component": {"type": "string", "enum": list(COMPONENTS)},
+                    "component": {"type": "string", "enum": list(self.scope.system.diagnosable)},
                     "mechanism": s,
                     "summary": s,
                     "evidence_ids": ids,
@@ -184,21 +207,36 @@ class Investigator:
             Tool(
                 "propose_action",
                 self._propose_doc(),
-                {"kind": s, "target": s, "reason": s, "evidence_ids": ids},
+                self._propose_params(s, ids),
                 ("kind", "target", "reason", "evidence_ids"),
                 self._propose,
                 evidence=False,
             ),
         ]
 
+    def _legacy_spec(self) -> bool:
+        """The bench's shape (no executor kinds, default scope): keep the original tool text so
+        recorded turns keep their request hashes."""
+        return self.executable is None and self.scope == DEFAULT_SCOPE
+
     def _propose_doc(self) -> str:
-        if self.executable is None:
+        if self._legacy_spec():
             return _PROPOSE_DOC
-        kinds = [k for k, t in CATALOG.items() if t < 3 and k in self.executable]
-        return (
-            f"Propose a remediation. kinds: {', '.join(kinds)}. target is a deployment name. "
+        kinds = self.scope.proposable(self.executable)
+        doc = (
+            f"Propose a remediation. kinds: {', '.join(kinds) or 'none in this scope'}. "
+            f"target is one of: {', '.join(self.scope.target_names)}. "
             "The policy decides whether it runs."
         )
+        if "scale-deployment" in kinds:
+            doc += " For scale-deployment, give replicas."
+        return doc
+
+    def _propose_params(self, s: dict, ids: dict) -> dict:
+        params = {"kind": s, "target": s, "reason": s, "evidence_ids": ids}
+        if not self._legacy_spec() and "scale-deployment" in self.scope.proposable(self.executable):
+            params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
+        return params
 
     def _submit(
         self,
@@ -227,18 +265,52 @@ class Investigator:
         )
         return "diagnosis recorded"
 
-    def _propose(self, kind: str, target: str, reason: str, evidence_ids: list[str]) -> str:
+    def _propose(
+        self,
+        kind: str,
+        target: str,
+        reason: str,
+        evidence_ids: list[str],
+        replicas: int | None = None,
+    ) -> str:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
             raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
-        v = decide(kind, target, self.mode, self.executable)
+        params = {"replicas": replicas} if replicas is not None else {}
+        v = self.policy.decide(
+            kind,
+            target,
+            self.mode,
+            executable=self.executable,
+            params=params,
+            incident=self.incident_id,
+            history=self.history,
+        )
         p = Proposal(kind, target, reason, tuple(evidence_ids), v.tier, v.decision, v.reason)
+        p.params = params
         self.result.proposals.append(p)
         self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
         approved = v.decision == "allow"
         if v.decision == "needs-approval" and self.approver is not None:
-            approved = bool(self.approver(p))
+            with self.budget.paused():
+                approved = bool(self.approver(p))
             p.approved_by_human = approved
+            if approved:
+                # minutes may have passed: another incident may have acted on the target, a
+                # cooldown or the per-incident cap may now apply. A yes approves this action
+                # under the rules as they stand now, not as they stood when it was asked.
+                again = self.policy.decide(
+                    kind,
+                    target,
+                    self.mode,
+                    executable=self.executable,
+                    params=params,
+                    incident=self.incident_id,
+                    history=self.history,
+                )
+                if again.decision == "deny":
+                    approved = False
+                    p.decision, p.policy_reason = "deny", f"after approval: {again.reason}"
         self.events.emit(
             "action.decided",
             action=kind,
@@ -248,6 +320,8 @@ class Investigator:
             approved_by=p.approved_by,
         )
         if not approved:
+            if p.decision == "deny" and v.decision == "needs-approval":
+                return f"not executed: approved, but {p.policy_reason}"
             return (
                 f"not executed: {v.reason}"
                 if v.decision != "needs-approval"
@@ -255,21 +329,93 @@ class Investigator:
             )
         if self.executor is None:
             return "not executed: no executor attached"
+        if not self.history.claim(target, self.incident_id):
+            p.policy_reason = f"{target} is being changed by another incident"
+            self.events.emit("action.failed", action=kind, target=target, error=p.policy_reason)
+            return f"not executed: {p.policy_reason}; one action at a time"
+        try:
+            with self.budget.paused():
+                return self._execute(p)
+        finally:
+            self.history.finish(self.incident_id, kind, target, executed=p.executed)
+
+    def _execute(self, p: Proposal) -> str:
+        kind, target = p.kind, p.target
+        before = getattr(self.recovery_check, "before_action", None)
+        if before is not None:
+            try:
+                before(p)
+            except Exception as e:  # a snapshot that fails must not block the action
+                self.events.emit(
+                    "recovery.snapshot_failed", action=kind, target=target, error=str(e)
+                )
+        converging = ""
         try:
             self.executor(p)
+        except StillConverging as e:
+            converging = str(e)
         except Exception as e:
             p.error = f"{type(e).__name__}: {e}"
             self.events.emit("action.failed", action=kind, target=target, error=p.error)
             return f"{kind} on {target} failed: {p.error}"
         p.executed = True
-        self.events.emit("action.executed", action=kind, target=target)
+        if converging:
+            self.events.emit("action.executed", action=kind, target=target, note=converging)
+        else:
+            self.events.emit("action.executed", action=kind, target=target)
         if self.recovery_check is None:
             return f"executed {kind} on {target}"
-        ok = bool(self.recovery_check(p))
+        try:
+            res = self.recovery_check(p)
+        except Exception as e:
+            # the check itself broke (Prometheus down, a bad query): we do not know whether the
+            # action helped, so it is neither verified nor undone; a person decides.
+            p.recovery_detail = f"recovery check failed: {type(e).__name__}: {e}"
+            self.events.emit(
+                "recovery.checked",
+                action=kind,
+                target=target,
+                recovered=False,
+                harm=False,
+                undo=False,
+                reason=p.recovery_detail,
+            )
+            self.events.emit(
+                "action.left_in_place", action=kind, target=target, reason=p.recovery_detail
+            )
+            return (
+                f"executed {kind} on {target}, but {p.recovery_detail}; it stays in place. "
+                "Escalate to a human with your diagnosis."
+            )
+        ok = bool(res)
         p.recovered = ok
-        self.events.emit("recovery.checked", action=kind, target=target, recovered=ok)
+        # A plain bool (older checks) means "failed, undo"; a RecoveryResult says why, and
+        # whether there is evidence the action made things worse.
+        harm = getattr(res, "harm", not ok)
+        undo = getattr(res, "undo", not ok)
+        why = getattr(res, "reason", "")
+        p.recovery_detail = why or None
+        self.events.emit(
+            "recovery.checked",
+            action=kind,
+            target=target,
+            recovered=ok,
+            harm=harm,
+            undo=undo,
+            reason=why,
+            seconds=getattr(res, "seconds", None),
+            signal_start=getattr(res, "signal_start", None),
+            signal_end=getattr(res, "signal_end", None),
+        )
         if ok:
-            return f"executed {kind} on {target}; recovery verified"
+            return f"executed {kind} on {target}; recovery verified" + (f" ({why})" if why else "")
+        if not undo:
+            self.events.emit("action.left_in_place", action=kind, target=target, reason=why)
+            return (
+                f"executed {kind} on {target}; not recovered yet ({why}), and nothing shows it "
+                "made things worse, so it stays in place. Escalate to a human with your "
+                "diagnosis and this progress."
+            )
         if self.rollback is None:
             return f"executed {kind} on {target}; recovery failed (no rollback handler attached)"
         try:

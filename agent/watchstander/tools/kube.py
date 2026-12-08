@@ -33,8 +33,18 @@ _NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 Runner = Callable[[list[str]], tuple[int, str, str]]
 
 
+_KUBECTL_TIMEOUT = re.compile(r"^--timeout=(\d+)s$")
+
+
 def _run(args: list[str]) -> tuple[int, str, str]:
-    done = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603
+    """Run kubectl. The process may run as long as its own --timeout asks (rollout status waits
+    up to 300 s), plus a margin; a process timeout comes back as exit 124, not an exception."""
+    waits = [int(m.group(1)) for a in args if (m := _KUBECTL_TIMEOUT.match(a))]
+    limit = max([60, *(w + 30 for w in waits)])
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=limit, check=False)  # noqa: S603
+    except subprocess.TimeoutExpired:
+        return 124, "", f"kubectl did not finish within {limit}s"
     return done.returncode, done.stdout, done.stderr
 
 
@@ -58,6 +68,13 @@ class Kube:
     context: str = field(default_factory=_default_context)
     namespace: str = "shop"
     run: Runner = field(default=_run)
+    #: Readable kinds: a subset of KINDS, set by the scope's read.kinds.
+    kinds: tuple[str, ...] = KINDS
+
+    def __post_init__(self) -> None:
+        bad = [k for k in self.kinds if k not in KINDS]
+        if bad:
+            raise ValueError(f"not readable: {bad}")
 
     def _kubectl(self, *args: str) -> str:
         cmd = [*kubectl_base(self.context, self.namespace), *args]
@@ -67,8 +84,8 @@ class Kube:
         return out.strip() or "(no output)"
 
     def get(self, kind: str, name: str | None = None) -> str:
-        if kind not in KINDS:
-            raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+        if kind not in self.kinds:
+            raise ValueError(f"kind must be one of {', '.join(self.kinds)}")
         if kind == "events":
             out = self._kubectl("get", "events", "--sort-by=.lastTimestamp")
             lines = out.splitlines()
@@ -77,8 +94,9 @@ class Kube:
         return self._kubectl(*args)
 
     def describe(self, kind: str, name: str) -> str:
-        if kind not in KINDS or kind == "events":
-            raise ValueError(f"kind must be one of {', '.join(k for k in KINDS if k != 'events')}")
+        if kind not in self.kinds or kind == "events":
+            names = ", ".join(k for k in self.kinds if k != "events")
+            raise ValueError(f"kind must be one of {names}")
         return self._kubectl("describe", kind, name_ok(name))
 
     def pod_logs(
@@ -121,12 +139,12 @@ class Kube:
 
     def tools(self) -> list[Tool]:
         s, i, b = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
-        kind = {"type": "string", "enum": list(KINDS)}
+        kind = {"type": "string", "enum": list(self.kinds)}
         return [
             Tool(
                 "k8s_get",
-                "kubectl get (wide) for a kind in the shop namespace; 'events' returns the "
-                "latest 40 events.",
+                f"kubectl get (wide) for a kind in the {self.namespace} namespace; 'events' "
+                "returns the latest 40 events.",
                 {"kind": kind, "name": s},
                 ("kind",),
                 self.get,
