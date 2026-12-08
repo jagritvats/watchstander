@@ -55,11 +55,18 @@ spec:
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
             - {name: scope, mountPath: /etc/watchstander, readOnly: true}
+            {{- if .Values.persistence.enabled }}
+            - {name: state, mountPath: {{ .Values.persistence.mountPath }}}
+            {{- end }}
           resources: {{- toYaml .Values.resources | nindent 12 }}
       volumes:
         - {name: tmp, emptyDir: {}}
         - name: scope
           configMap: {name: {{ .Release.Name }}-scope}
+        {{- if .Values.persistence.enabled }}
+        - name: state
+          persistentVolumeClaim: {claimName: {{ .Release.Name }}-state}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

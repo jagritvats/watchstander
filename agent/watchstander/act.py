@@ -21,7 +21,7 @@ import yaml
 
 from .loop import NothingToRollBack, Proposal
 from .policy import CATALOG
-from .scope import DEFAULT_SCOPE, RESOURCE_RATIO_CEILING, Scope, Target
+from .scope import DEFAULT_SCOPE, RESOURCE_RATIO_CEILING, Scope, Target, narrower
 from .tools.kube import Runner, _default_context, _run, kubectl_base, name_ok
 from .tools.signals import Signals
 
@@ -548,6 +548,62 @@ class KubeExecutor:
         if rc != 0:
             raise RuntimeError(err.strip() or f"kubectl exited {rc}")
         return out.strip()
+
+
+@dataclass(frozen=True)
+class RbacGap:
+    target: str
+    verb: str
+    resource: str
+    detail: str
+
+
+class RbacMismatchError(RuntimeError):
+    """Startup self-check found actions allowed by the scope that cluster RBAC refuses."""
+
+    def __init__(self, gaps: list[RbacGap]) -> None:
+        self.gaps = gaps
+        lines = [f"  {g.target}: cannot {g.verb} {g.resource} ({g.detail})" for g in gaps]
+        super().__init__("RBAC does not match scope:\n" + "\n".join(lines))
+
+
+def check_rbac(
+    scope: Scope,
+    *,
+    context: str | None = None,
+    run: Runner = _run,
+) -> list[RbacGap]:
+    """Run `kubectl auth can-i` for each writable target and enabled resource in the scope."""
+    if scope.mode == "read-only":
+        return []
+    ctx = _default_context() if context is None else context
+    gaps: list[RbacGap] = []
+    checked: set[tuple[str, str]] = set()
+
+    def verify(target_label: str, verb: str, resource: str) -> None:
+        if (verb, resource) in checked:
+            return
+        checked.add((verb, resource))
+        cmd = [*kubectl_base(ctx, scope.namespace), "auth", "can-i", verb, resource]
+        rc, out, err = run(cmd)
+        ans = out.strip().lower()
+        if rc != 0 or ans != "yes":
+            gaps.append(RbacGap(target_label, verb, resource, ans or err.strip() or f"rc={rc}"))
+
+    for t in scope.targets:
+        if narrower(scope.mode, t.mode) == "read-only":
+            continue
+        res_kind = "statefulsets" if t.kind == "StatefulSet" else "deployments"
+        verify(t.name, "patch", f"{res_kind}/{t.name}")
+        if t.configmap is not None and scope.enabled("set-config") and t.allows("set-config"):
+            verify(t.name, "patch", f"configmaps/{t.configmap.name}")
+        if t.hpa is not None and scope.enabled("hpa-bounds") and t.allows("hpa-bounds"):
+            verify(t.name, "patch", f"horizontalpodautoscalers/{t.hpa}")
+        if t.dlq_job is not None and scope.enabled("replay-dlq") and t.allows("replay-dlq"):
+            verify(t.name, "create", "jobs")
+        if t.actions is not None and "delete-pod" in t.actions and scope.enabled("delete-pod"):
+            verify(t.name, "delete", "pods")
+    return gaps
 
 
 def firing_pages(signals: Signals) -> frozenset[str]:

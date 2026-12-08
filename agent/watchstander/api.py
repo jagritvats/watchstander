@@ -19,6 +19,7 @@ from __future__ import annotations
 import hmac
 import html
 import itertools
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,8 +30,9 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from .events import EventLog
-from .loop import Investigation, Investigator, Proposal
+from .loop import Diagnosis, Investigation, Investigator, Proposal
 from .money import fmt
+from .writeup import write_draft
 
 
 @dataclass
@@ -85,16 +87,72 @@ class Service:
         approval_timeout_s: float = 600,
         approval_token: str | None = None,
         dedup_labels: tuple[str, ...] = DEDUP_LABELS,
+        store: Any = None,
+        notifier: Any = None,
+        draft_inbox_dir: str | None = None,
+        image_tags_fn: Callable[[], dict[str, str]] | None = None,
     ) -> None:
         self.factory = factory
         self.approval_timeout_s = approval_timeout_s
         self.approval_token = approval_token or None
         self.dedup_labels = dedup_labels
+        self.store = store
+        self.notifier = notifier
+        self.draft_inbox_dir = draft_inbox_dir
+        self.image_tags_fn = image_tags_fn
         self.incidents: dict[str, Incident] = {}
         self.approvals: dict[str, PendingApproval] = {}
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self.threads: list[threading.Thread] = []
+        if self.store is not None:
+            self._restore()
+
+    def _restore(self) -> None:
+        max_id = 0
+        for row in self.store.load_incidents():
+            ev = EventLog()
+            ev.events = list(row["events"])
+            inv_res = Investigation(cost_micros=row["cost_micros"])
+            if row["diagnosis"]:
+                d = row["diagnosis"]
+                inv_res.diagnosis = Diagnosis(
+                    d["component"],
+                    d["mechanism"],
+                    d["summary"],
+                    tuple(d.get("evidence_ids") or ()),
+                    d.get("confidence", "medium"),
+                )
+            for pr in row["proposals"]:
+                pr_clean = dict(pr)
+                pr_clean["evidence_ids"] = tuple(pr_clean.get("evidence_ids") or ())
+                inv_res.proposals.append(Proposal(**pr_clean))
+            inc = Incident(
+                row["id"],
+                row["alert"],
+                row["labels"],
+                ev,
+                status=row["status"],
+                result=inv_res,
+                error=row["error"],
+            )
+            self.incidents[inc.id] = inc
+            if inc.id.startswith("inc-") and inc.id[4:].isdigit():
+                max_id = max(max_id, int(inc.id[4:]))
+        self._ids = itertools.count(max_id + 1)
+        for row in self.store.load_approvals():
+            pr = dict(row["proposal"])
+            pr["evidence_ids"] = tuple(pr.get("evidence_ids") or ())
+            pending = PendingApproval(
+                row["id"],
+                row["incident_id"],
+                Proposal(**pr),
+                approved=row["approved"],
+                approved_by=row["approved_by"],
+            )
+            if row["answered"]:
+                pending.done.set()
+            self.approvals[pending.id] = pending
 
     def open(self, alert: str, labels: dict[str, str]) -> Incident | None:
         key = self._key(alert, labels)
@@ -105,8 +163,16 @@ class Service:
                     "failed",
                 ):
                     return None
-            inc = Incident(f"inc-{next(self._ids)}", alert, labels, EventLog())
+            inc_id = f"inc-{next(self._ids)}"
+            on_ev = (
+                (lambda ev, iid=inc_id, al=alert: self.notifier.notify_event(iid, al, ev))
+                if self.notifier is not None
+                else None
+            )
+            inc = Incident(inc_id, alert, labels, EventLog(on_event=on_ev))
             self.incidents[inc.id] = inc
+            if self.store is not None:
+                self.store.save_incident(inc)
         t = threading.Thread(target=self._investigate, args=(inc,), daemon=True)
         self.threads.append(t)
         t.start()
@@ -120,18 +186,37 @@ class Service:
             pending = PendingApproval(f"{inc.id}-a{len(self.approvals) + 1}", inc.id, p)
             self.approvals[pending.id] = pending
             inc.status = "awaiting-approval"
+            if self.store is not None:
+                self.store.save_approval(pending)
+                self.store.save_incident(inc)
+            if self.notifier is not None:
+                self.notifier.notify_approval(pending.id, inc.id, inc.alert, p)
             pending.done.wait(self.approval_timeout_s)
             inc.status = "investigating"
             p.approved_by = pending.approved_by
+            if self.store is not None:
+                self.store.save_approval(pending)
+                self.store.save_incident(inc)
             return pending.approved
 
         try:
             inv = self.factory(inc.events, approver, inc)
             inc.result = inv.result
             inc.result = inv.run(inc.alert, inc.labels)
+            if self.draft_inbox_dir is not None:
+                try:
+                    tags = self.image_tags_fn() if self.image_tags_fn is not None else {}
+                    write_draft(self.draft_inbox_dir, inc, applies_to=tags)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "failed to write post-incident draft for %s", inc.id, exc_info=True
+                    )
             inc.status = "closed"
         except Exception as e:
             inc.error, inc.status = f"{type(e).__name__}: {e}", "failed"
+        finally:
+            if self.store is not None:
+                self.store.save_incident(inc)
 
     def authorized(self, authorization: str | None) -> bool:
         if self.approval_token is None:
@@ -152,6 +237,8 @@ class Service:
             "token-holder" if self.approval_token else "anonymous"
         )
         pending.done.set()
+        if self.store is not None:
+            self.store.save_approval(pending)
         return pending
 
 

@@ -57,3 +57,9 @@ scope:
 resources:
   requests: {cpu: 50m, memory: 128Mi}
   limits: {memory: 384Mi}
+
+persistence:
+  enabled: false
+  size: 1Gi
+  mountPath: /var/lib/watchstander
+  storageClassName: ""

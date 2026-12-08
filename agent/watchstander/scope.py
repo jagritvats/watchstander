@@ -281,6 +281,15 @@ class Budget(_Strict):
     max_wall_seconds: float = Field(900, gt=0)
 
 
+class NotificationSettings(_Strict):
+    webhook_url_env: str | None = None
+    slack_webhook_env: str | None = None
+    public_url: str = ""
+
+
+RbacMismatchPolicy = Literal["refuse", "read-only"]
+
+
 class Scope(_Strict):
     version: Literal[1] = 1
     namespace: str = "shop"
@@ -292,6 +301,11 @@ class Scope(_Strict):
     system: SystemSettings = SystemSettings()
     budget: Budget = Budget()
     dry_run_first: bool = False
+    rbac_check_on_startup: bool = False
+    on_rbac_mismatch: RbacMismatchPolicy = "refuse"
+    state_db: str | None = None
+    draft_inbox_dir: str | None = None
+    notifications: NotificationSettings = NotificationSettings()
     recovery_timeout_seconds: float = Field(120, gt=0)
     approval_timeout_seconds: float = Field(600, gt=0)
     #: Alerts are one incident when these labels agree (alertname always counts).

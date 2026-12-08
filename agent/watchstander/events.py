@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
 Kind = Literal[
     "incident.opened",
+    "rbac.degraded",
     "model.turn",
     "tool.called",
     "tool.failed",
@@ -33,8 +35,14 @@ Kind = Literal[
 
 
 class EventLog:
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.path = path
+        self.on_event = on_event
         self.events: list[dict[str, Any]] = []
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +54,8 @@ class EventLog:
         if self.path is not None:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, default=str) + "\n")
+        if self.on_event is not None:
+            self.on_event(event)
         return event
 
     def of_kind(self, kind: Kind) -> list[dict[str, Any]]:

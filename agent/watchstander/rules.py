@@ -64,12 +64,16 @@ class PastAction:
 class ActionHistory:
     """Thread-safe record of actions, and which incident is acting on which target right now.
 
-    One per service: cooldowns and the one-at-a-time lock see every incident."""
+    One per service: cooldowns and the one-at-a-time lock see every incident. When backed by a
+    `StateStore`, past actions are restored on startup so cooldowns survive restarts."""
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time, store: Any = None) -> None:
         self.clock = clock
+        self._store = store
         self._lock = threading.Lock()
-        self._done: list[PastAction] = []
+        self._done: list[PastAction] = (
+            [PastAction(**row) for row in store.load_history()] if store is not None else []
+        )
         self._busy: dict[str, str] = {}
 
     def snapshot(self) -> tuple[tuple[PastAction, ...], dict[str, str]]:
@@ -86,10 +90,13 @@ class ActionHistory:
             return True
 
     def finish(self, incident: str, kind: str, target: str, *, executed: bool) -> None:
+        rec = PastAction(incident, kind, target, self.clock(), executed)
         with self._lock:
-            self._done.append(PastAction(incident, kind, target, self.clock(), executed))
+            self._done.append(rec)
             if self._busy.get(target) == incident:
                 del self._busy[target]
+        if self._store is not None:
+            self._store.record_action(rec)
 
 
 # ---- the request a rule sees ---------------------------------------------------------------
