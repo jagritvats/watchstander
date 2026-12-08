@@ -33,9 +33,13 @@ BASE_TIERS = {
     "escalate": 0,
     "rollout-restart": 1,
     "rollback-deployment": 1,
-    "replay-dlq": 1,
+    "delete-pod": 1,
     "scale-deployment": 2,
+    "set-resources": 2,
     "set-config": 2,
+    "replay-dlq": 2,
+    "pause-traffic": 2,
+    "hpa-bounds": 2,
 }
 
 CUSTOM = parse_scope(
@@ -99,6 +103,9 @@ MUTANTS = [
     ("if base is None:", "if False:"),
     ('"purge-topic": 3,', '"purge-topic": 1,'),
     ('"scale-deployment": 2,', '"scale-deployment": 1,'),
+    ('"replay-dlq": 2,', '"replay-dlq": 1,'),
+    ('"set-resources": 2,', '"set-resources": 1,'),
+    ('"delete-pod": 1,', '"delete-pod": 0,'),
     ("if mode not in MODES:", "if False:"),
     ("if executable is not None and kind not in executable:", "if False:"),
     ("if executable is not None and kind not in executable:", "if executable is None:"),

@@ -318,7 +318,12 @@ def test_an_executor_failure_is_recorded_not_swallowed():
 
 def test_kinds_the_executor_cannot_run_are_denied_and_never_reach_a_human():
     asked = []
-    ex = KubeExecutor(context="ctx", namespace="shop", run=lambda cmd: pytest.fail(str(cmd)))
+    ex = KubeExecutor(
+        context="ctx",
+        namespace="shop",
+        supported=frozenset({"rollout-restart", "rollback-deployment", "scale-deployment"}),
+        run=lambda cmd: pytest.fail(str(cmd)),
+    )
     model = ScriptedModel(_action_turns("replay-dlq", "settlement-worker"))
     r = Investigator(
         model,
@@ -420,10 +425,10 @@ def test_kube_executor_scale_rollback_errors_if_prior_replicas_unknown():
         ex.rollback(p)
 
 
-def test_kube_executor_rollback_unsupported_kind_raises_not_implemented():
+def test_kube_executor_rollback_replay_dlq_has_nothing_to_roll_back():
     ex = KubeExecutor(context="ctx", namespace="shop", run=lambda cmd: (0, "", ""))
     p = _make_proposal("replay-dlq", "settlement-worker")
-    with pytest.raises(NotImplementedError, match="no rollback for replay-dlq"):
+    with pytest.raises(NothingToRollBack, match="cannot be undone"):
         ex.rollback(p)
 
 

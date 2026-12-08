@@ -178,16 +178,67 @@ def one_action_per_target(req: Request) -> Opinion:
 
 @rule("replica-bounds")
 def replica_bounds(req: Request) -> Opinion:
-    if req.kind != "scale-deployment" or "replicas" not in req.params:
+    if req.kind == "scale-deployment" and "replicas" in req.params:
+        t = req.scope.target(req.target)
+        n = req.params["replicas"]
+        if t is None or not isinstance(n, int) or isinstance(n, bool):
+            return "deny", f"replicas must be a whole number, not {n!r}"
+        if not t.replicas.min <= n <= t.replicas.max:
+            return "deny", (
+                f"{n} replicas is outside {t.name}'s bounds {t.replicas.min}..{t.replicas.max}"
+            )
+    if req.kind == "hpa-bounds":
+        t = req.scope.target(req.target)
+        if t is None:
+            return None
+        lo = req.params.get("min_replicas")
+        hi = req.params.get("max_replicas")
+        if lo is None and hi is None:
+            return "deny", "hpa-bounds requires min_replicas or max_replicas"
+        for label, val in (("min_replicas", lo), ("max_replicas", hi)):
+            if val is None:
+                continue
+            if not isinstance(val, int) or isinstance(val, bool):
+                return "deny", f"{label} must be a whole number, not {val!r}"
+            if not t.replicas.min <= val <= t.replicas.max:
+                return "deny", (
+                    f"{label}={val} is outside {t.name}'s bounds {t.replicas.min}..{t.replicas.max}"
+                )
+        if lo is not None and hi is not None and lo > hi:
+            return "deny", f"min_replicas ({lo}) cannot exceed max_replicas ({hi})"
+    return None
+
+
+@rule("config-key-allowed")
+def config_key_allowed(req: Request) -> Opinion:
+    if req.kind != "set-config":
         return None
     t = req.scope.target(req.target)
-    n = req.params["replicas"]
-    if t is None or not isinstance(n, int) or isinstance(n, bool):
-        return "deny", f"replicas must be a whole number, not {n!r}"
-    if not t.replicas.min <= n <= t.replicas.max:
+    if t is None or t.configmap is None:
+        return "deny", f"{req.target} has no allowlisted configmap in this scope"
+    key = req.params.get("key")
+    if not isinstance(key, str) or key not in t.configmap.allowed_keys:
         return "deny", (
-            f"{n} replicas is outside {t.name}'s bounds {t.replicas.min}..{t.replicas.max}"
+            f"key {key!r} is not in {t.name}'s allowed configmap keys "
+            f"({', '.join(t.configmap.allowed_keys)})"
         )
+    if not isinstance(req.params.get("value"), str):
+        return "deny", "set-config requires a string value"
+    return None
+
+
+@rule("action-params-valid")
+def action_params_valid(req: Request) -> Opinion:
+    if req.kind == "set-resources" and not req.params.get("memory") and not req.params.get("cpu"):
+        return "deny", "set-resources requires memory and/or cpu limit"
+    if req.kind == "replay-dlq":
+        t = req.scope.target(req.target)
+        if t is not None and t.dlq_job is None:
+            return "deny", f"{t.name} has no dlq_job configured in this scope"
+    if req.kind == "delete-pod":
+        pod = req.params.get("pod")
+        if not isinstance(pod, str) or not pod.strip():
+            return "deny", "delete-pod requires a pod name"
     return None
 
 
@@ -251,6 +302,8 @@ def builtin_rules(scope: Scope) -> list[Rule]:
         cooldown(p.limits.cooldown_seconds),
         one_action_per_target,
         replica_bounds,
+        config_key_allowed,
+        action_params_valid,
         *(freeze(w) for w in p.freeze),
         *(declarative(s) for s in p.rules),
     ]

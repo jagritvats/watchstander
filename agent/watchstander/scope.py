@@ -31,8 +31,10 @@ from .policy import CATALOG, MODES, TARGETS, Mode
 from .tools.kube import KINDS
 
 REPLICA_CEILING = 50
+RESOURCE_RATIO_CEILING = 4.0
 _NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+WorkloadKind = Literal["Deployment", "StatefulSet"]
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WEEKDAYS: tuple[Weekday, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 Restriction = Literal["deny", "needs-approval"]
@@ -91,20 +93,62 @@ class Replicas(_Strict):
         return self
 
 
-class Target(_Strict):
-    """A Deployment the agent may change, and how."""
+class ResourceBounds(_Strict):
+    """Upper ratio for set-resources relative to the container's current limit."""
+
+    max_ratio: float = Field(2.0, gt=1.0, le=RESOURCE_RATIO_CEILING)
+
+
+class ConfigTarget(_Strict):
+    """One ConfigMap and the exact keys set-config may touch (never Secrets)."""
 
     name: str
+    allowed_keys: tuple[str, ...] = ()
+
+    @field_validator("name")
+    @classmethod
+    def _valid_cm(cls, v: str) -> str:
+        return _k8s_name(v)
+
+    @field_validator("allowed_keys")
+    @classmethod
+    def _non_empty_keys(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v:
+            raise ValueError("configmap.allowed_keys must name at least one key")
+        return v
+
+
+class DlqJob(_Strict):
+    """One-shot Kubernetes Job spec for replay-dlq (no kubectl exec)."""
+
+    image: str
+    command: tuple[str, ...] = ()
+
+
+class Target(_Strict):
+    """A workload (Deployment or StatefulSet) the agent may change, and how."""
+
+    name: str
+    kind: WorkloadKind = "Deployment"
     #: Kinds allowed on this target. None: every enabled kind.
     actions: tuple[str, ...] | None = None
     #: A stricter mode for this target only (read-only < approve-all < auto-tier1).
     mode: Mode | None = None
     replicas: Replicas = Replicas()
+    resources: ResourceBounds = ResourceBounds()
+    configmap: ConfigTarget | None = None
+    hpa: str | None = None
+    dlq_job: DlqJob | None = None
 
     @field_validator("name")
     @classmethod
     def _valid_name(cls, v: str) -> str:
         return _k8s_name(v)
+
+    @field_validator("hpa")
+    @classmethod
+    def _valid_hpa(cls, v: str | None) -> str | None:
+        return _k8s_name(v) if v is not None else None
 
     @field_validator("actions")
     @classmethod

@@ -23,21 +23,89 @@ rules:
     resources: [pods]
     verbs: [get, list]
   {{- if ne .Values.scope.mode "read-only" }}
-  {{- $writable := list }}
+  {{- $deps := list }}
+  {{- $sts := list }}
+  {{- $cms := list }}
+  {{- $hpas := list }}
+  {{- $allowDeletePod := false }}
+  {{- $allowDlqJob := false }}
   {{- range .Values.scope.targets }}
   {{- if ne (default "" .mode) "read-only" }}
-  {{- $writable = append $writable .name }}
+  {{- $kind := default "Deployment" .kind }}
+  {{- if eq $kind "StatefulSet" }}
+  {{- $sts = append $sts .name }}
+  {{- else }}
+  {{- $deps = append $deps .name }}
+  {{- end }}
+  {{- if .configmap }}
+  {{- $cms = append $cms .configmap.name }}
+  {{- end }}
+  {{- if .hpa }}
+  {{- $hpas = append $hpas .hpa }}
+  {{- else if and .actions (has "hpa-bounds" .actions) }}
+  {{- $hpas = append $hpas .name }}
+  {{- end }}
+  {{- if and .actions (has "delete-pod" .actions) }}
+  {{- $allowDeletePod = true }}
+  {{- end }}
+  {{- if .dlq_job }}
+  {{- $allowDlqJob = true }}
   {{- end }}
   {{- end }}
-  {{- if $writable }}
-  # Act: restart, roll back and scale, on the scope's writable targets only.
+  {{- end }}
+  {{- if and .Values.scope.kinds (hasKey .Values.scope.kinds "delete-pod") }}
+  {{- if (index .Values.scope.kinds "delete-pod").enabled }}
+  {{- $allowDeletePod = true }}
+  {{- end }}
+  {{- end }}
+  {{- if $deps }}
+  # Act on Deployment targets listed in the scope only.
   - apiGroups: [apps]
     resources: [deployments, deployments/scale]
     resourceNames:
-      {{- range $writable }}
+      {{- range $deps }}
       - {{ . | quote }}
       {{- end }}
     verbs: [patch, update]
+  {{- end }}
+  {{- if $sts }}
+  # Act on StatefulSet targets listed in the scope only.
+  - apiGroups: [apps]
+    resources: [statefulsets, statefulsets/scale]
+    resourceNames:
+      {{- range $sts }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [patch, update]
+  {{- end }}
+  {{- if $cms }}
+  # Change only allowlisted ConfigMaps named in scope targets. Never Secrets.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames:
+      {{- range ($cms | uniq) }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [patch, update]
+  {{- end }}
+  {{- if $hpas }}
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    resourceNames:
+      {{- range ($hpas | uniq) }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [get, list, patch, update]
+  {{- end }}
+  {{- if $allowDeletePod }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  {{- end }}
+  {{- if $allowDlqJob }}
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, get, list, watch]
   {{- end }}
   {{- end }}
 ---

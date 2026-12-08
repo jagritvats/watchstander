@@ -4,8 +4,8 @@ Deterministic and table-driven, so it can be read in a minute and tested exhaust
 
 Tiers:
     0  no cluster change: escalate to a human with a recommended step. Always allowed.
-    1  reversible and scoped: restart or roll back one deployment, replay one dead-letter topic
-    2  reversible but wide: scale a deployment, change a setting
+    1  reversible and scoped: restart Deployment/StatefulSet, roll back Deployment, delete one pod
+    2  reversible but wide: scale, resources/HPA, one ConfigMap key, replay DLQ, pause traffic
     3  irreversible: delete or purge data. Never allowed, approved or not.
 
 Modes:
@@ -43,9 +43,13 @@ CATALOG: dict[str, int] = {
     "escalate": 0,
     "rollout-restart": 1,
     "rollback-deployment": 1,
-    "replay-dlq": 1,
+    "delete-pod": 1,
     "scale-deployment": 2,
+    "set-resources": 2,
     "set-config": 2,
+    "replay-dlq": 2,
+    "pause-traffic": 2,
+    "hpa-bounds": 2,
     "purge-topic": 3,
     "delete-topic": 3,
     "delete-pvc": 3,

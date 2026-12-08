@@ -234,8 +234,36 @@ class Investigator:
     def _propose_params(self, s: dict, ids: dict) -> dict:
         params = {"kind": s, "target": s, "reason": s, "evidence_ids": ids}
         if not self._legacy_spec():
-            if "scale-deployment" in self.scope.proposable(self.executable):
+            kinds = set(self.scope.proposable(self.executable))
+            if "scale-deployment" in kinds:
                 params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
+            if "delete-pod" in kinds:
+                params["pod"] = {"type": "string", "description": "delete-pod only: pod name"}
+            if "set-resources" in kinds:
+                params["container"] = {
+                    "type": "string",
+                    "description": "set-resources only: container name (optional)",
+                }
+                params["memory"] = {
+                    "type": "string",
+                    "description": "set-resources only: memory limit, e.g. 512Mi",
+                }
+                params["cpu"] = {
+                    "type": "string",
+                    "description": "set-resources only: CPU limit, e.g. 500m",
+                }
+            if "set-config" in kinds:
+                params["key"] = {"type": "string", "description": "set-config only: ConfigMap key"}
+                params["value"] = {"type": "string", "description": "set-config only: new value"}
+            if "hpa-bounds" in kinds:
+                params["min_replicas"] = {
+                    "type": "integer",
+                    "description": "hpa-bounds only: minimum replicas",
+                }
+                params["max_replicas"] = {
+                    "type": "integer",
+                    "description": "hpa-bounds only: maximum replicas",
+                }
             params["recommended_action"] = {
                 "type": "string",
                 "description": "escalate only: recommended human remediation step",
@@ -277,15 +305,31 @@ class Investigator:
         evidence_ids: list[str],
         replicas: int | None = None,
         recommended_action: str | None = None,
+        pod: str | None = None,
+        container: str | None = None,
+        memory: str | None = None,
+        cpu: str | None = None,
+        key: str | None = None,
+        value: str | None = None,
+        min_replicas: int | None = None,
+        max_replicas: int | None = None,
     ) -> str:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
             raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
-        params: dict[str, Any] = {}
-        if replicas is not None:
-            params["replicas"] = replicas
-        if recommended_action is not None:
-            params["recommended_action"] = recommended_action
+        extra = {
+            "replicas": replicas,
+            "recommended_action": recommended_action,
+            "pod": pod,
+            "container": container,
+            "memory": memory,
+            "cpu": cpu,
+            "key": key,
+            "value": value,
+            "min_replicas": min_replicas,
+            "max_replicas": max_replicas,
+        }
+        params: dict[str, Any] = {k: val for k, val in extra.items() if val is not None}
         v = self.policy.decide(
             kind,
             target,
