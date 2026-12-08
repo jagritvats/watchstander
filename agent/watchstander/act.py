@@ -599,6 +599,7 @@ class RbacGap:
     verb: str
     resource: str
     detail: str
+    namespace: str = ""
 
 
 class RbacMismatchError(RuntimeError):
@@ -606,7 +607,11 @@ class RbacMismatchError(RuntimeError):
 
     def __init__(self, gaps: list[RbacGap]) -> None:
         self.gaps = gaps
-        lines = [f"  {g.target}: cannot {g.verb} {g.resource} ({g.detail})" for g in gaps]
+        lines = [
+            f"  {g.namespace + '/' if g.namespace else ''}{g.target}: "
+            f"cannot {g.verb} {g.resource} ({g.detail})"
+            for g in gaps
+        ]
         super().__init__("RBAC does not match scope:\n" + "\n".join(lines))
 
 
@@ -632,7 +637,9 @@ def check_rbac(
         ans = out.strip().lower()
         if rc != 0 or ans != "yes":
             gaps.append(
-                RbacGap(f"{ns}/{target_label}", verb, resource, ans or err.strip() or f"rc={rc}")
+                RbacGap(
+                    target_label, verb, resource, ans or err.strip() or f"rc={rc}", namespace=ns
+                )
             )
 
     for t in scope.targets:

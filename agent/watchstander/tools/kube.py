@@ -163,6 +163,31 @@ class Kube:
             if multi
             else f"the {self.all_namespaces[0]} namespace"
         )
+        if multi:
+            get_fn = self.get
+            describe_fn = self.describe
+            logs_fn = self.pod_logs
+            history_fn = self.deploy_history
+            top_fn = self.top
+        else:
+
+            def get_fn(kind: str, name: str | None = None) -> str:
+                return self.get(kind, name)
+
+            def describe_fn(kind: str, name: str) -> str:
+                return self.describe(kind, name)
+
+            def logs_fn(
+                target: str, tail: int = 200, previous: bool = False, grep: str | None = None
+            ) -> str:
+                return self.pod_logs(target, tail=tail, previous=previous, grep=grep)
+
+            def history_fn(deployment: str) -> str:
+                return self.deploy_history(deployment)
+
+            def top_fn() -> str:
+                return self.top()
+
         return [
             Tool(
                 "k8s_get",
@@ -170,7 +195,7 @@ class Kube:
                 "returns the latest 40 events.",
                 {"kind": kind, "name": s, **ns_param},
                 ("kind",),
-                self.get,
+                get_fn,
             ),
             Tool(
                 "k8s_describe",
@@ -178,7 +203,7 @@ class Kube:
                 "recent events.",
                 {"kind": kind, "name": s, **ns_param},
                 ("kind", "name"),
-                self.describe,
+                describe_fn,
             ),
             Tool(
                 "pod_logs",
@@ -186,7 +211,7 @@ class Kube:
                 "crashed container. grep filters lines.",
                 {"target": s, "tail": i, "previous": b, "grep": s, **ns_param},
                 ("target",),
-                self.pod_logs,
+                logs_fn,
             ),
             Tool(
                 "deploy_history",
@@ -194,14 +219,14 @@ class Kube:
                 "revisions.",
                 {"deployment": s, **ns_param},
                 ("deployment",),
-                self.deploy_history,
+                history_fn,
             ),
             Tool(
                 "pod_resources",
                 "CPU and memory use per pod (kubectl top).",
                 {**ns_param},
                 (),
-                self.top,
+                top_fn,
             ),
         ]
 
