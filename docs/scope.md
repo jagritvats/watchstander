@@ -21,10 +21,11 @@ scope that tries to pass one fails to load, and the error names the setting:
 | ceiling (in code) | what a scope may do | refused |
 |---|---|---|
 | action kinds: `policy.CATALOG` | switch a kind off, allow it on some targets only | unknown kinds (`kubectl-exec`) |
-| tiers: 1 scoped and reversible, 2 wide, 3 irreversible | raise a tier (restart becomes tier 2 and needs approval) | lowering a tier; enabling or allowing any tier-3 kind (purge, delete) |
+| tiers: 0 escalate (no cluster write), 1 scoped and reversible, 2 wide, 3 irreversible | raise a tier (restart becomes tier 2 and needs approval) | lowering a tier; restricting tier-0 `escalate`; enabling or allowing any tier-3 kind (purge, delete) |
 | modes: `read-only` < `approve-all` < `auto-tier1` | a stricter mode for one target | a looser one (a target mode never loosens the global mode) |
 | readable kinds: `tools.kube.KINDS` | read fewer kinds | `secrets`, or any kind not in the list |
 | replicas: at most 50 | set per-target bounds | bounds above 50, or min above max |
+| resource limit ratio: at most 4.0x | set per-target `resources.max_ratio` | ratio above 4.0x or ≤ 1.0x |
 | policy rules | add restrictions | rules that allow: they cannot (see below) |
 
 Unknown keys are errors too, so a typo such as `mod: auto-tier1` cannot silently do nothing.
@@ -55,19 +56,32 @@ it), [`generic.yaml`](../examples/scope/generic.yaml) (a starting point for your
 
 ```yaml
 version: 1                       # required to be 1 when given
-namespace: shop                  # the namespace the agent reads and acts in
+namespace: shop                  # primary namespace
+namespaces: [shop, payments]     # optional: when set (>1), read tools gain a namespace arg
 mode: approve-all                # read-only | approve-all | auto-tier1
+dry_run_first: true              # run `kubectl --dry-run=server -o yaml` and diff before acting
+rbac_check_on_startup: true      # run `kubectl auth can-i` for every writable target at startup
+on_rbac_mismatch: refuse         # refuse | read-only
 
 kinds:                           # per action kind; only narrowing settings
   set-config: {enabled: false}   # off everywhere
   rollback-deployment: {tier: 2} # raise a tier: now it needs a human
 
-targets:                         # the Deployments the agent may change; nothing else
+targets:                         # Deployments or StatefulSets by name or label selector
   - name: ledger-service
     mode: read-only              # stricter than the global mode, for this target only
   - name: pricing-api
-    actions: [rollout-restart, rollback-deployment]   # default: every enabled kind
-    replicas: {min: 2, max: 8}   # bounds for scale-deployment (default 1..6, ceiling 50)
+    kind: Deployment             # Deployment (default) | StatefulSet
+    actions: [rollout-restart, rollback-deployment, delete-pod, set-resources, hpa-bounds]
+    replicas: {min: 2, max: 8}   # bounds for scale-deployment and hpa-bounds (ceiling 50)
+    resources: {max_ratio: 2.0}  # upper limit ratio for set-resources (ceiling 4.0)
+    hpa: pricing-api             # optional HPA name (defaults to target name)
+  - name: settlement-worker
+    configmap: {name: settlement-cfg, allowed_keys: [BATCH_SIZE]}   # never Secrets
+    dlq_job: {image: watchstander/dlq-replayer:v1}                  # tier-2 Job, no exec
+  - namespace: payments
+    selector: {matchLabels: {watchstander.io/actionable: "true"}}   # weaker RBAC lock (no resourceNames)
+    actions: [rollout-restart]
 
 policy:
   limits:
@@ -89,6 +103,7 @@ policy:
       reason: a human's call
   plugins:                       # Python rules, "module:attr"; they run inside the agent
     - watchstander.contrib.rules:business_hours_only_for_wide_actions
+  load_entry_points: true        # also discover `watchstander.rules` package entry points
 
 read:
   kinds: [pods, deployments, replicasets, services, endpoints, events, configmaps]
@@ -102,6 +117,12 @@ system:                          # what the model is told about the system it gu
   components: [ledger-service, postgres, ...]   # what a diagnosis may name; "none" is added
 
 budget: {max_usd: "1.00", max_tool_calls: 60, max_wall_seconds: 900}
+state_db: /var/lib/watchstander/state.sqlite   # optional SQLite persistence across restarts
+draft_inbox_dir: /var/lib/watchstander/inbox   # optional post-incident draft write-ups
+notifications:
+  webhook_url_env: WATCHSTANDER_WEBHOOK_URL
+  slack_webhook_env: WATCHSTANDER_SLACK_WEBHOOK
+  public_url: https://watchstander.internal
 recovery_timeout_seconds: 120    # how long the page has to clear before the agent rolls back
 approval_timeout_seconds: 600    # an unanswered approval counts as declined
 dedup_labels: [service, namespace]   # one incident per alertname + these labels
