@@ -292,8 +292,25 @@ class Investigator:
         self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
         approved = v.decision == "allow"
         if v.decision == "needs-approval" and self.approver is not None:
-            approved = bool(self.approver(p))
+            with self.budget.paused():
+                approved = bool(self.approver(p))
             p.approved_by_human = approved
+            if approved:
+                # minutes may have passed: another incident may have acted on the target, a
+                # cooldown or the per-incident cap may now apply. A yes approves this action
+                # under the rules as they stand now, not as they stood when it was asked.
+                again = self.policy.decide(
+                    kind,
+                    target,
+                    self.mode,
+                    executable=self.executable,
+                    params=params,
+                    incident=self.incident_id,
+                    history=self.history,
+                )
+                if again.decision == "deny":
+                    approved = False
+                    p.decision, p.policy_reason = "deny", f"after approval: {again.reason}"
         self.events.emit(
             "action.decided",
             action=kind,
@@ -303,6 +320,8 @@ class Investigator:
             approved_by=p.approved_by,
         )
         if not approved:
+            if p.decision == "deny" and v.decision == "needs-approval":
+                return f"not executed: approved, but {p.policy_reason}"
             return (
                 f"not executed: {v.reason}"
                 if v.decision != "needs-approval"
@@ -315,7 +334,8 @@ class Investigator:
             self.events.emit("action.failed", action=kind, target=target, error=p.policy_reason)
             return f"not executed: {p.policy_reason}; one action at a time"
         try:
-            return self._execute(p)
+            with self.budget.paused():
+                return self._execute(p)
         finally:
             self.history.finish(self.incident_id, kind, target, executed=p.executed)
 
