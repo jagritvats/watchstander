@@ -126,7 +126,9 @@ class Service:
             return pending.approved
 
         try:
-            inc.result = self.factory(inc.events, approver, inc).run(inc.alert, inc.labels)
+            inv = self.factory(inc.events, approver, inc)
+            inc.result = inv.result
+            inc.result = inv.run(inc.alert, inc.labels)
             inc.status = "closed"
         except Exception as e:
             inc.error, inc.status = f"{type(e).__name__}: {e}", "failed"
@@ -178,6 +180,13 @@ def create_app(service: Service) -> FastAPI:
             raise HTTPException(404, "no such incident")
         return {**_summary(inc), "timeline": inc.events.events}
 
+    @app.get("/approvals/{approval_id}")
+    def get_approval(approval_id: str) -> dict[str, Any]:
+        p = service.approvals.get(approval_id)
+        if p is None:
+            raise HTTPException(404, "no such approval")
+        return _approval_detail(p, service.incidents.get(p.incident_id))
+
     @app.post("/approvals/{approval_id}")
     def approve(
         approval_id: str, answer: Answer, authorization: str | None = Header(None)
@@ -200,12 +209,7 @@ def create_app(service: Service) -> FastAPI:
             for i in service.incidents.values()
         )
         pending = "".join(
-            f"<li><b>{html.escape(p.proposal.kind)}</b> on {html.escape(str(p.proposal.target))}"
-            f" (tier {p.proposal.tier}): {html.escape(p.proposal.reason)} "
-            f"<small>evidence {html.escape(', '.join(p.proposal.evidence_ids))}; "
-            f"incident {html.escape(p.incident_id)}</small> "
-            f"<button onclick=\"answer('{p.id}', true)\">approve</button> "
-            f"<button onclick=\"answer('{p.id}', false)\">decline</button></li>"
+            _render_pending(p, service.incidents.get(p.incident_id))
             for p in service.approvals.values()
             if not p.done.is_set()
         )
@@ -219,6 +223,84 @@ def create_app(service: Service) -> FastAPI:
 def _diag(i: Incident) -> str:
     d = i.result.diagnosis if i.result else None
     return f"{d.component}: {d.mechanism}" if d else (i.error or "")
+
+
+def _cited_evidence(inc: Incident | None, ids: tuple[str, ...]) -> list[dict[str, str]]:
+    if inc is None or inc.result is None:
+        return []
+    entries = inc.result.ledger.entries
+    out = []
+    for eid in ids:
+        entry = entries.get(eid)
+        if entry is not None:
+            out.append(
+                {
+                    "id": entry.id,
+                    "tool": entry.tool,
+                    "query": entry.query,
+                    "snippet": entry.result[:300],
+                }
+            )
+    return out
+
+
+def _approval_detail(p: PendingApproval, inc: Incident | None) -> dict[str, Any]:
+    d = inc.result.diagnosis if inc and inc.result else None
+    return {
+        "id": p.id,
+        "incident_id": p.incident_id,
+        "alert": inc.alert if inc else None,
+        "answered": p.done.is_set(),
+        "approved": p.approved,
+        "approved_by": p.approved_by,
+        "proposal": p.proposal.__dict__,
+        "diagnosis": d.__dict__ if d else None,
+        "cited_evidence": _cited_evidence(inc, p.proposal.evidence_ids),
+    }
+
+
+def _render_pending(p: PendingApproval, inc: Incident | None) -> str:
+    prop = p.proposal
+    params = (
+        f" <code>{html.escape(', '.join(f'{k}={v}' for k, v in prop.params.items()))}</code>"
+        if prop.params
+        else ""
+    )
+    parts = [
+        f"<li><b>{html.escape(prop.kind)}</b> on {html.escape(str(prop.target))}{params}"
+        f" (tier {prop.tier}): {html.escape(prop.reason)} "
+        f"<small>incident {html.escape(p.incident_id)}</small> "
+        f"<button onclick=\"answer('{p.id}', true)\">approve</button> "
+        f"<button onclick=\"answer('{p.id}', false)\">decline</button>"
+    ]
+    d = inc.result.diagnosis if inc and inc.result else None
+    if d is not None:
+        parts.append(
+            f"<div class='meta'><b>Diagnosis:</b> {html.escape(d.component)} &mdash; "
+            f"{html.escape(d.mechanism)} ({html.escape(d.summary)})</div>"
+        )
+    cited = _cited_evidence(inc, prop.evidence_ids)
+    if cited:
+        items = "".join(
+            f"<li><code>[{html.escape(c['id'])}]</code> {html.escape(c['tool'])}"
+            f"({html.escape(c['query'])}): {html.escape(c['snippet'])}</li>"
+            for c in cited
+        )
+        parts.append(f"<div class='meta'><b>Evidence:</b><ul>{items}</ul></div>")
+    elif prop.evidence_ids:
+        eids = html.escape(", ".join(prop.evidence_ids))
+        parts.append(f"<div class='meta'><small>evidence {eids}</small></div>")
+    if prop.command:
+        parts.append(
+            f"<div class='meta'><b>Command:</b> <code>{html.escape(prop.command)}</code></div>"
+        )
+    if prop.dry_run_diff:
+        parts.append(
+            f"<details open><summary><b>Dry-run diff</b></summary>"
+            f"<pre>{html.escape(prop.dry_run_diff)}</pre></details>"
+        )
+    parts.append("</li>")
+    return "".join(parts)
 
 
 def _summary(i: Incident) -> dict[str, Any]:
@@ -236,7 +318,9 @@ def _summary(i: Incident) -> dict[str, Any]:
 
 _PAGE = """<!doctype html><meta charset="utf-8"><title>watchstander</title>
 <style>body{{font:14px system-ui;margin:2rem;max-width:60rem}}
-td,th{{padding:.3rem .6rem;text-align:left}}</style>
+td,th{{padding:.3rem .6rem;text-align:left}}
+.meta{{margin:.3rem 0 .3rem 1rem;color:#333}}
+pre{{background:#f6f8fa;padding:.6rem;overflow:auto;border-radius:4px}}</style>
 <h1>watchstander</h1><h2>Waiting for you</h2><ul>{pending}</ul>
 <h2>Incidents</h2><table><tr><th>id</th><th>alert</th><th>status</th><th>diagnosis</th></tr>{rows}</table>
 <script>async function answer(id, ok){{

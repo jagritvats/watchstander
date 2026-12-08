@@ -10,9 +10,14 @@ undo; `NothingToRollBack` says so and a person takes over.
 
 from __future__ import annotations
 
+import difflib
+import shlex
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
+
+import yaml
 
 from .loop import NothingToRollBack, Proposal
 from .policy import CATALOG
@@ -23,6 +28,41 @@ from .tools.signals import Signals
 #: The kinds this executor can carry out. The policy denies the rest, so no one approves them.
 SUPPORTED = frozenset({"rollout-restart", "rollback-deployment", "scale-deployment"})
 _REVISION = r"jsonpath={.metadata.annotations.deployment\.kubernetes\.io/revision}"
+_VOLATILE_META = frozenset(
+    {"managedFields", "resourceVersion", "uid", "generation", "creationTimestamp", "selfLink"}
+)
+
+
+@dataclass(frozen=True)
+class DryRunResult:
+    command: str
+    diff: str
+
+
+def _normalize_manifest(text: str) -> list[str]:
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return text.splitlines()
+    if not isinstance(doc, dict):
+        return text.splitlines()
+    clean: dict[str, Any] = {k: v for k, v in doc.items() if k != "status"}
+    meta = clean.get("metadata")
+    if isinstance(meta, dict):
+        clean["metadata"] = {k: v for k, v in meta.items() if k not in _VOLATILE_META}
+    return yaml.safe_dump(clean, sort_keys=True).splitlines()
+
+
+def _yaml_diff(before: str, after: str, *, label: str) -> str:
+    diff = difflib.unified_diff(
+        _normalize_manifest(before),
+        _normalize_manifest(after),
+        fromfile=f"before {label}",
+        tofile=f"after {label}",
+        lineterm="",
+        n=3,
+    )
+    return "\n".join(diff)
 
 
 @dataclass
@@ -50,6 +90,27 @@ class KubeExecutor:
         bounds = self.scope.target(p.target).replicas  # type: ignore[union-attr]
         wanted = p.params.get("replicas", self.replicas)
         return max(bounds.min, min(int(wanted), bounds.max))
+
+    def _mutate_args(self, p: Proposal, dep: str) -> list[str]:
+        if p.kind == "rollout-restart":
+            return ["rollout", "restart", dep]
+        if p.kind == "rollback-deployment":
+            return ["rollout", "undo", dep]
+        if p.kind == "scale-deployment":
+            return ["scale", dep, f"--replicas={self._replicas(p)}"]
+        raise NotImplementedError(f"no executor for {p.kind}")
+
+    def command(self, p: Proposal) -> str:
+        dep = self._guard(p, "")
+        return shlex.join([*kubectl_base(self.context, self.namespace), *self._mutate_args(p, dep)])
+
+    def dry_run(self, p: Proposal) -> DryRunResult:
+        dep = self._guard(p, "dry-run of ")
+        args = self._mutate_args(p, dep)
+        cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
+        before = self._k_out("get", dep, "-o", "yaml")
+        after = self._k_out(*args, "--dry-run=server", "-o", "yaml")
+        return DryRunResult(command=cmd_str, diff=_yaml_diff(before, after, label=dep))
 
     def __call__(self, p: Proposal) -> None:
         dep = self._guard(p, "")

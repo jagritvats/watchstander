@@ -3,6 +3,7 @@
 Deterministic and table-driven, so it can be read in a minute and tested exhaustively.
 
 Tiers:
+    0  no cluster change: escalate to a human with a recommended step. Always allowed.
     1  reversible and scoped: restart or roll back one deployment, replay one dead-letter topic
     2  reversible but wide: scale a deployment, change a setting
     3  irreversible: delete or purge data. Never allowed, approved or not.
@@ -39,6 +40,7 @@ Decision = Literal["allow", "needs-approval", "deny"]
 
 #: kind -> tier. Anything not listed is unknown and denied.
 CATALOG: dict[str, int] = {
+    "escalate": 0,
     "rollout-restart": 1,
     "rollback-deployment": 1,
     "replay-dlq": 1,
@@ -85,6 +87,10 @@ def decide(
     base = CATALOG.get(kind)
     if base is None:
         return Verdict("deny", 0, f"{kind!r} is not in the action catalog")
+    if base == 0:
+        if mode not in MODES:
+            return Verdict("deny", 0, f"unknown mode {mode!r}: nothing executes")
+        return Verdict("allow", 0, f"{kind} makes no cluster change; always allowed")
     tier = max(base, scope.tier_of(kind))  # a scope may raise a tier, never lower it
     if tier >= 3:
         return Verdict("deny", tier, f"{kind} is irreversible; only a human does that, by hand")

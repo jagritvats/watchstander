@@ -30,6 +30,7 @@ APPS = {
     "loadgen-spike",
 }
 BASE_TIERS = {
+    "escalate": 0,
     "rollout-restart": 1,
     "rollback-deployment": 1,
     "replay-dlq": 1,
@@ -58,6 +59,8 @@ def expected(scope, kind, target, mode, executable=None):
     tier = BASE_TIERS.get(kind)
     if tier is None:
         return "deny"
+    if tier == 0:
+        return "allow" if mode in ("read-only", "approve-all", "auto-tier1") else "deny"
     if scope == "default":
         if target not in APPS:
             return "deny"
@@ -86,6 +89,8 @@ def expected(scope, kind, target, mode, executable=None):
 MUTANTS = [
     ("if tier >= 3:", "if tier > 3:"),
     ("if tier >= 3:", "if tier >= 2:"),
+    ("if base == 0:", "if False:"),
+    ("if base == 0:", "if base <= 1:"),
     ('if mode == "read-only":', 'if mode != "read-only":'),
     ('if mode == "read-only":', "if False:"),
     ('if mode == "auto-tier1" and tier == 1:', 'if mode == "auto-tier1" and tier <= 2:'),

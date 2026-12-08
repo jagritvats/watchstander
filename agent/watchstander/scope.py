@@ -247,6 +247,7 @@ class Scope(_Strict):
     read: ReadSettings = ReadSettings()
     system: SystemSettings = SystemSettings()
     budget: Budget = Budget()
+    dry_run_first: bool = False
     recovery_timeout_seconds: float = Field(120, gt=0)
     approval_timeout_seconds: float = Field(600, gt=0)
     #: Alerts are one incident when these labels agree (alertname always counts).
@@ -264,6 +265,8 @@ class Scope(_Strict):
             base = CATALOG.get(kind)
             if base is None:
                 raise ValueError(f"unknown action kind {kind!r}; known: {', '.join(CATALOG)}")
+            if base == 0:
+                raise ValueError(f"{kind}: tier-0 actions are always allowed and cannot be changed")
             if base >= 3 and s.enabled:
                 raise ValueError(f"{kind}: tier-3 kinds cannot be enabled")
             if s.tier is not None and s.tier < base:
@@ -304,7 +307,7 @@ class Scope(_Strict):
         runnable by the executor when it says what it can run."""
         out = []
         for kind, base in CATALOG.items():
-            if max(base, self.tier_of(kind)) >= 3 or not self.enabled(kind):
+            if base == 0 or max(base, self.tier_of(kind)) >= 3 or not self.enabled(kind):
                 continue
             if executable is not None and kind not in executable:
                 continue

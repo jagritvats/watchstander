@@ -101,6 +101,9 @@ class Proposal:
     decision: str
     policy_reason: str
     params: dict[str, Any] = field(default_factory=dict)
+    command: str | None = None
+    dry_run_diff: str | None = None
+    escalated: bool = False
     executed: bool = False
     approved_by_human: bool = False
     approved_by: str | None = None
@@ -218,8 +221,10 @@ class Investigator:
             return _PROPOSE_DOC
         kinds = self.scope.proposable(self.executable)
         doc = (
-            f"Propose a remediation. kinds: {', '.join(kinds) or 'none in this scope'}. "
-            f"target is one of: {', '.join(self.scope.target_names)}. "
+            f"Propose a remediation. kinds: {', '.join((*kinds, 'escalate'))}. "
+            f"target is one of: {', '.join(self.scope.target_names)} "
+            "(or any component for escalate). "
+            "Use escalate when the fix is outside your scope, naming the recommended human step. "
             "The policy decides whether it runs."
         )
         if "scale-deployment" in kinds:
@@ -228,8 +233,13 @@ class Investigator:
 
     def _propose_params(self, s: dict, ids: dict) -> dict:
         params = {"kind": s, "target": s, "reason": s, "evidence_ids": ids}
-        if not self._legacy_spec() and "scale-deployment" in self.scope.proposable(self.executable):
-            params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
+        if not self._legacy_spec():
+            if "scale-deployment" in self.scope.proposable(self.executable):
+                params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
+            params["recommended_action"] = {
+                "type": "string",
+                "description": "escalate only: recommended human remediation step",
+            }
         return params
 
     def _submit(
@@ -266,11 +276,16 @@ class Investigator:
         reason: str,
         evidence_ids: list[str],
         replicas: int | None = None,
+        recommended_action: str | None = None,
     ) -> str:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
             raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
-        params = {"replicas": replicas} if replicas is not None else {}
+        params: dict[str, Any] = {}
+        if replicas is not None:
+            params["replicas"] = replicas
+        if recommended_action is not None:
+            params["recommended_action"] = recommended_action
         v = self.policy.decide(
             kind,
             target,
@@ -284,6 +299,60 @@ class Investigator:
         p.params = params
         self.result.proposals.append(p)
         self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
+        if v.tier == 0 and v.decision == "allow":
+            p.escalated = True
+            self.events.emit(
+                "action.decided",
+                action=kind,
+                target=target,
+                decision=v.decision,
+                approved=True,
+                approved_by=None,
+            )
+            self.events.emit(
+                "action.escalated",
+                action=kind,
+                target=target,
+                reason=reason,
+                recommended_action=recommended_action,
+                evidence=list(evidence_ids),
+            )
+            step = recommended_action or reason
+            return f"escalated to a human for {target}: {step}"
+        if v.decision in ("allow", "needs-approval") and self.executor is not None:
+            cmd_fn = getattr(self.executor, "command", None)
+            if callable(cmd_fn):
+                try:
+                    p.command = str(cmd_fn(p))
+                except Exception:
+                    p.command = None
+            dry_fn = getattr(self.executor, "dry_run", None)
+            if self.scope.dry_run_first and callable(dry_fn):
+                try:
+                    dry = dry_fn(p)
+                except Exception as e:
+                    p.error = f"dry-run failed: {type(e).__name__}: {e}"
+                    self.events.emit(
+                        "action.dry_run",
+                        action=kind,
+                        target=target,
+                        command=p.command,
+                        ok=False,
+                        error=p.error,
+                    )
+                    self.events.emit("action.failed", action=kind, target=target, error=p.error)
+                    return f"not executed: {p.error}"
+                p.command = dry.command
+                p.dry_run_diff = dry.diff
+                self.result.ledger.record("dry_run", dry.command, dry.diff or "(no diff)")
+                self.events.emit(
+                    "action.dry_run",
+                    action=kind,
+                    target=target,
+                    command=dry.command,
+                    ok=True,
+                    diff=dry.diff,
+                )
         approved = v.decision == "allow"
         if v.decision == "needs-approval" and self.approver is not None:
             approved = bool(self.approver(p))

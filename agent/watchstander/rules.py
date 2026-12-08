@@ -290,7 +290,7 @@ class Policy:
         history: ActionHistory | None = None,
     ) -> Verdict:
         core = decide(kind, target, mode, executable, self.scope)
-        if core.decision == "deny":
+        if core.decision == "deny" or core.tier == 0:
             return core
         done, busy = history.snapshot() if history is not None else ((), {})
         req = Request(

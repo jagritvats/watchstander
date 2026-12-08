@@ -31,6 +31,7 @@ policy:
     max_actions_per_incident: 3
     cooldown_seconds: 600
 
+dry_run_first: true
 budget:
   max_usd: "2.00"
   max_tool_calls: 80

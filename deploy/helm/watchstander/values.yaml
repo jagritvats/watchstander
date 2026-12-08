@@ -50,6 +50,7 @@ scope:
   read:
     knowledge: [/app/runbooks]
 
+  dry_run_first: true
   recovery_timeout_seconds: 120
   approval_timeout_seconds: 600
 

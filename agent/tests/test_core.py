@@ -65,7 +65,9 @@ EXECUTABLE = (None, frozenset({"rollout-restart", "scale-deployment"}))
 def test_policy_table(kind, target, mode, executable):
     v = decide(kind, target, mode, executable)
     tier = CATALOG[kind]
-    if (
+    if tier == 0:
+        assert v.decision == ("allow" if mode in MODES else "deny")
+    elif (
         tier >= 3
         or target not in TARGETS
         or mode not in MODES
