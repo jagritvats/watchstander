@@ -36,8 +36,8 @@ def test_bench_smoke_is_valid_yaml_with_expected_triggers_and_guards():
     assert inputs["faults"]["default"] == "control-traffic-spike,redis-latency"
     assert inputs["mode"]["default"] == "read-only"
 
-    assert triggers["push"]["branches"] == ["main"]
-    assert triggers["push"]["paths"] == EXPECTED_PATHS
+    # Pre-merge on pull_request + manual workflow_dispatch only; no duplicate post-merge push run.
+    assert "push" not in triggers
     assert triggers["pull_request"]["paths"] == EXPECTED_PATHS
 
 

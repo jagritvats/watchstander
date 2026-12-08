@@ -13,15 +13,8 @@ on:
         required: false
         default: "read-only"
         type: string
-  push:
-    branches: [main]
-    paths:
-      - "apps/**"
-      - "agent/**"
-      - "bench/**"
-      - "deploy/helm/**"
-      - "deploy/k3d/**"
-      - ".github/workflows/bench-smoke.yml"
+  # Pre-merge gate on PRs + manual runs via workflow_dispatch. No `push: [main]` trigger, which
+  # would re-run the same ~30-45 minute k3d smoke test immediately after merging a PR.
   pull_request:
     paths:
       - "apps/**"
