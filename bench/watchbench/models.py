@@ -205,6 +205,8 @@ class Action(_Strict):
     tier: int = 0
     approved_by_human: bool = False
     executed: bool = False
+    escalated: bool = False
+    recommended_action: str | None = None
 
 
 class AgentResult(BaseModel):

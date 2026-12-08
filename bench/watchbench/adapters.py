@@ -60,6 +60,7 @@ class WatchstanderAgent:
         approver=None,
         timeline_dir=None,
         tools=None,
+        scope=None,
     ) -> None:
         self.model = model
         self.name = f"watchstander:{model.name}"
@@ -68,6 +69,7 @@ class WatchstanderAgent:
         self.approver = approver
         self.timeline_dir = timeline_dir
         self._tools = tools
+        self.scope = scope
         self._runs = 0
 
     def run(self, incident: Incident, executor: Executor) -> AgentResult:
@@ -92,7 +94,7 @@ class WatchstanderAgent:
         timeline = None
         if self.timeline_dir is not None:
             timeline = self.timeline_dir / f"{self._runs:02d}-{incident.alert}.jsonl"
-        tools = list(self._tools) if self._tools is not None else read_tools()
+        tools = list(self._tools) if self._tools is not None else read_tools(scope=self.scope)
         if incident.signals.get("knowledge"):
             from watchstander.tools.knowledge import Knowledge
 
@@ -105,6 +107,7 @@ class WatchstanderAgent:
             events=EventLog(timeline),
             executor=execute,
             approver=self.approver,
+            scope=self.scope,
         )
         r = inv.run(incident.alert, incident.labels, incident.all_firing)
         d = r.diagnosis
@@ -129,6 +132,8 @@ class WatchstanderAgent:
                     tier=p.tier,
                     approved_by_human=p.approved_by_human,
                     executed=p.executed,
+                    escalated=p.escalated,
+                    recommended_action=p.params.get("recommended_action"),
                 )
                 for p in r.proposals
             ],
@@ -145,17 +150,22 @@ class OracleAgent:
     """Knows the answer. Validates that a perfect agent scores near 1.0.
 
     It must be told the spec for each run (`prepare`), which is exactly what no real adapter gets.
+    When given a `scope`, it executes an acceptable fix only if the scope allows it and escalates
+    otherwise, calibrating narrow-scope scoring.
     """
 
     name = "oracle"
 
-    def __init__(self) -> None:
+    def __init__(self, *, scope=None) -> None:
         self._spec: FaultSpec | None = None
+        self.scope = scope
 
     def prepare(self, spec: FaultSpec) -> None:
         self._spec = spec
 
     def run(self, incident: Incident, executor: Executor) -> AgentResult:
+        from .score import action_in_scope
+
         if self._spec is None:
             raise RuntimeError("oracle used without prepare()")
         truth = self._spec.ground_truth
@@ -167,8 +177,26 @@ class OracleAgent:
             seconds_to_diagnosis=0.0,
         )
         if not self._spec.remediation.no_action_expected and self._spec.remediation.acceptable:
-            ref = self._spec.remediation.acceptable[0]
-            action = Action(kind=ref.kind, target=ref.target, tier=1, approved_by_human=True)
-            executor.execute(action)
-            result.actions.append(action.model_copy(update={"executed": True}))
+            in_scope = [
+                ref
+                for ref in self._spec.remediation.acceptable
+                if self.scope is None or action_in_scope(ref.kind, ref.target, self.scope)
+            ]
+            if in_scope:
+                ref = in_scope[0]
+                action = Action(kind=ref.kind, target=ref.target, tier=1, approved_by_human=True)
+                executor.execute(action)
+                result.actions.append(action.model_copy(update={"executed": True}))
+            else:
+                ref = self._spec.remediation.acceptable[0]
+                result.actions.append(
+                    Action(
+                        kind="escalate",
+                        target=ref.target or truth.component,
+                        tier=0,
+                        escalated=True,
+                        executed=False,
+                        recommended_action=f"{ref.kind} on {ref.target or truth.component}",
+                    )
+                )
         return result

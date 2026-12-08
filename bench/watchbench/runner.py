@@ -113,6 +113,7 @@ def run_fault(
     *,
     timing: Timing | None = None,
     signals: dict[str, str] | None = None,
+    scope=None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> RunRecord:
     timing = timing or Timing()
@@ -167,7 +168,7 @@ def run_fault(
             # Expected alerts are allowed to still be resolving; anything else is a regression.
             after = set(env.firing_alerts()) - firing_at_page - set(spec.expected_alerts)
             new_alerts = tuple(sorted(after))
-        record.scores = score(spec, result, Observations(recovered, new_alerts))
+        record.scores = score(spec, result, Observations(recovered, new_alerts), scope=scope)
         record.valid = True
         return record
     finally:

@@ -75,6 +75,9 @@ def run(
     allow_cloud: bool = typer.Option(
         False, help="permit paid or subscription-billed model calls (any model-backed agent)"
     ),
+    scope: Path = typer.Option(
+        None, "--scope", help="scope profile YAML (e.g. bench/profiles/shop-narrow.yaml)"
+    ),
 ) -> None:
     if agent not in (*AGENTS, "watchstander", *EXTERNAL_AGENTS):
         raise typer.BadParameter(f"unknown agent {agent!r}")
@@ -89,6 +92,11 @@ def run(
     results = out_dir / "results.jsonl"
     done = _done_ids(results)
     env = LiveEnvironment(TOKEN)
+    loaded_scope = None
+    if scope is not None:
+        from watchstander.scope import load_scope
+
+        loaded_scope = load_scope(scope)
     if agent == "watchstander":
         from watchstander.llm import build_model
         from watchstander.money import usd
@@ -102,8 +110,13 @@ def run(
             effort=effort,
             allow_cloud=allow_cloud,
         )
+        effective_mode = loaded_scope.mode if loaded_scope is not None else mode
         adapter = WatchstanderAgent(
-            chat, mode=mode, max_micros=usd(max_usd), timeline_dir=out_dir / "timelines"
+            chat,
+            mode=effective_mode,
+            max_micros=usd(max_usd),
+            timeline_dir=out_dir / "timelines",
+            scope=loaded_scope,
         )
     elif agent == "claude-code":
         from .baselines import ClaudeCodeAgent
@@ -117,6 +130,8 @@ def run(
         from .baselines import HolmesGPTAgent
 
         adapter = HolmesGPTAgent(model=model or DEFAULT_MODEL, prometheus_url=env.ep.prometheus)
+    elif agent == "oracle":
+        adapter = OracleAgent(scope=loaded_scope)
     else:
         adapter = AGENTS[agent]()
     for spec in specs:
@@ -129,6 +144,7 @@ def run(
             adapter,
             env,
             signals={"knowledge": str(REPO / "runbooks")},
+            scope=loaded_scope,
             log=lambda m: console.print(f"  {m}"),
         )
         with results.open("a", encoding="utf-8") as fh:
