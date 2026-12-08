@@ -273,3 +273,36 @@ def test_before_action_runs_before_the_executor():
         recovery_check=Check(),
     ).run("Page", {})
     assert order == ["snapshot", "act", "check"]
+
+
+DLT = "SettlementDeadLetters"
+DLT_SIGNAL = {"promql": "sum(rate(settlement_dlt_messages_total[1m]))", "target": 0}
+
+
+def _dlt_checker(w):
+    sig = Signals(
+        prometheus="http://prom.test", http=httpx.Client(transport=httpx.MockTransport(w.handler))
+    )
+    s = RecoverySettings(signals={DLT: DLT_SIGNAL})
+    return ProgressRecoveryChecker(sig, DLT, s, sleep=w.sleep, clock=w.clock)
+
+
+def test_dead_letters_stopping_is_waited_out_while_the_5m_alert_catches_up():
+    # dead letters stop at t=30, but increase(...[5m]) keeps the page firing until ~t=330
+    w = World(pages=lambda t: [DLT] if t < 330 else [], signal=lambda t: 0.4 if t < 30 else 0.0)
+    r = _dlt_checker(w)()
+    assert r.recovered and not r.harm and r.seconds >= 390
+
+
+def test_a_signal_at_target_before_the_action_that_stays_there_is_never_harm():
+    w = World(pages=lambda t: [DLT] if t < 200 else [], signal=lambda t: 0.0)
+    r = _dlt_checker(w)()
+    assert r.recovered and not r.harm
+
+
+def test_dead_letters_starting_after_the_action_and_not_stopping_is_harm():
+    w = World(pages=lambda t: [DLT], signal=lambda t: 0.0 if t < 20 else 0.3)
+    c = _dlt_checker(w)
+    c.before_action()
+    r = c()
+    assert r.harm and r.undo

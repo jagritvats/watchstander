@@ -258,7 +258,12 @@ class SignalSpec(_Strict):
         return v < ref - step if self.direction == "down" else v > ref + step
 
     def worse_by(self, v: float, ref: float, margin: float) -> bool:
-        """v is further from the target than ref, by more than margin of ref's distance."""
+        """v is further from the target than ref, by more than margin of ref's distance. A value
+        still at target is never worse; from a baseline at target, any clear miss is."""
+        if self.reached(v):
+            return False
+        if self.reached(ref):
+            ref = self.target
         step = margin * self._distance(ref)
         return v > ref + step if self.direction == "down" else v < ref - step
 

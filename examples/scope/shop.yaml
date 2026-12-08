@@ -38,6 +38,12 @@ recovery:
       promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})'
       direction: down
       target: 200
+    SettlementDeadLetters:
+      # the alert is increase(...[5m]) > 5, so it fires ~5 min past the last dead letter;
+      # the 1m rate at 0 says the fix worked long before that
+      promql: 'sum(rate(settlement_dlt_messages_total[1m]))'
+      direction: down
+      target: 0
     SettlementFallingBehind:
       promql: 'sum(rate(settlement_orders_settled_total[1m])) / clamp_min(sum(rate(http_server_requests_seconds_count{application="ledger-service",uri="/orders",method="POST",status="201"}[1m])), 0.001)'
       direction: up
