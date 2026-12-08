@@ -20,6 +20,13 @@ approvals:
   # Or name an existing Secret with key "token".
   tokenSecret: ""
 
+alerts:
+  # Every webhook is checked against Prometheus before an incident opens, and the investigation
+  # uses Prometheus's labels, not the request's. To also require a bearer token on the webhook,
+  # name a Secret with key "token" here and give Alertmanager the same token
+  # (receivers[].webhook_configs[].http_config.authorization.credentials).
+  tokenSecret: ""
+
 # What the agent may look at and change: the scope file (docs/scope.md), rendered into a
 # ConfigMap. The same targets become the RBAC Role's resourceNames, so the policy and the cluster
 # cannot disagree; in read-only mode the Role grants no write verbs at all.

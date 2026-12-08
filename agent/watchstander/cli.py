@@ -159,6 +159,10 @@ def serve(
     knowledge: str = typer.Option(None, help="runbook/incident dirs (os.pathsep-joined)"),
     namespace: str = typer.Option(None, help="namespace the agent reads and acts in"),
     recovery_timeout: float = typer.Option(None, help="seconds to wait for the page to clear"),
+    alerts_token_env: str = typer.Option(
+        "WATCHSTANDER_ALERTS_TOKEN",
+        help="env var holding a bearer token the Alertmanager webhook must send (optional)",
+    ),
     approval_token_env: str = typer.Option(
         "WATCHSTANDER_APPROVAL_TOKEN", help="env var holding the bearer token for approvals"
     ),
@@ -196,7 +200,12 @@ def serve(
         effort=effort,
         allow_cloud=allow_cloud,
     )
-    service = build_service(chat, scope=scope, approval_token=token or None)
+    service = build_service(
+        chat,
+        scope=scope,
+        approval_token=token or None,
+        alerts_token=os.environ.get(alerts_token_env) or None,
+    )
     uvicorn.run(create_app(service), host=host, port=port)
 
 
@@ -318,12 +327,14 @@ def build_service(
     signals=None,
     executor_factory=None,
     policy=None,
+    alerts_token: str | None = None,
+    verify_alerts: bool = True,
 ):
     """The service `serve` runs. In an acting mode every investigation gets an executor, a
     recovery check on its own page, and (through the executor) a rollback. One action history
     is shared by all incidents, so cooldowns and the one-action-per-target lock see them all."""
     from .act import KubeExecutor, firing_pages
-    from .api import Service
+    from .api import Service, prometheus_verifier
     from .recovery import ProgressRecoveryChecker
     from .rules import ActionHistory, Policy
     from .tools import Signals
@@ -360,9 +371,15 @@ def build_service(
             incident_id=incident.id,
         )
 
+    def fetch_alerts() -> list[dict]:
+        return signals._get(f"{signals.prometheus}/api/v1/alerts", {})["data"]["alerts"]
+
     return Service(
         factory,
         approval_token=approval_token,
         approval_timeout_s=scope.approval_timeout_seconds,
         dedup_labels=scope.dedup_labels,
+        verify=prometheus_verifier(fetch_alerts, scope.dedup_labels) if verify_alerts else None,
+        alerts_token=alerts_token,
+        max_open_incidents=scope.max_open_incidents,
     )

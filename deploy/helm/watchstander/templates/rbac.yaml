@@ -30,9 +30,18 @@ rules:
   {{- end }}
   {{- end }}
   {{- if $writable }}
-  # Act: restart, roll back and scale, on the scope's writable targets only.
+  # Act: restart and roll back (both a patch), on the scope's writable targets only. No update:
+  # nothing the executor runs replaces a whole Deployment.
   - apiGroups: [apps]
-    resources: [deployments, deployments/scale]
+    resources: [deployments]
+    resourceNames:
+      {{- range $writable }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: [patch]
+  # Scale: the scale subresource only (kubectl scale may PUT it).
+  - apiGroups: [apps]
+    resources: [deployments/scale]
     resourceNames:
       {{- range $writable }}
       - {{ . | quote }}

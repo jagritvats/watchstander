@@ -12,7 +12,7 @@ RUN apt-get update \
  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
  && chmod 0755 /usr/local/bin/kubectl \
  && pip install --no-cache-dir "uv==${UV_VERSION}" \
- && groupadd --system app && useradd --system --gid app --home /app app
+ && groupadd --system --gid 10001 app \n && useradd --system --uid 10001 --gid app --home /app app
 
 WORKDIR /app
 # Workspace metadata first (every member's pyproject is needed to resolve the lock), then code.
@@ -24,7 +24,8 @@ RUN uv sync --frozen --no-dev --package watchstander --no-install-project \
  && uv sync --frozen --no-dev --package watchstander
 COPY runbooks runbooks
 
-USER app
+# numeric, so a pod with runAsNonRoot can verify it is not root
+USER 10001:10001
 ENV PATH="/app/.venv/bin:${PATH}" \
     WATCHSTANDER_KUBE_CONTEXT="" \
     WATCHSTANDER_KAFKA_TOOLS="0" \

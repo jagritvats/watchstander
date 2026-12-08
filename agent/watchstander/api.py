@@ -1,6 +1,7 @@
 """The agent as a service: Alertmanager webhook in, investigations out, humans approve.
 
 POST /alerts                       Alertmanager webhook; each firing page opens an incident
+GET  /healthz                      liveness and readiness
 GET  /incidents                    list incidents
 GET  /incidents/{id}               one incident: diagnosis, proposals, timeline
 POST /approvals/{id}               {"approve": true|false, "approver": "name"} answers one
@@ -12,6 +13,12 @@ thread blocks on a pending approval until someone answers or the timeout passes 
 With an approval token set, answering needs `Authorization: Bearer <token>`; without one anyone
 who reaches the port can approve, so `watchstander serve` refuses to act without a token unless
 told otherwise. Who answered is recorded on the proposal and in the timeline.
+
+A webhook is a claim, not evidence. With a verifier attached (`watchstander serve` attaches one),
+an incident opens only for an alert Prometheus itself reports firing, and the investigation gets
+Prometheus's labels and annotations, never the ones in the request: a forged webhook can neither
+start a paid investigation nor put words in the model's first message. An optional alerts token
+(Alertmanager's `http_config.authorization`) and a cap on open incidents bound it further.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ class PendingApproval:
     done: threading.Event = field(default_factory=threading.Event)
     approved: bool = False
     approved_by: str | None = None
+    timed_out: bool = False
 
 
 @dataclass
@@ -76,6 +84,40 @@ Factory = Callable[[EventLog, Callable[[Proposal], bool], Incident], Investigato
 #: Alerts are one incident when these labels agree (alertname always counts).
 DEDUP_LABELS = ("service", "namespace")
 
+#: Given a webhook's alertname and labels, the matching alert's labels and annotations as
+#: Prometheus reports them (firing), or None if Prometheus does not report it firing.
+Verifier = Callable[[str, dict[str, str]], dict[str, str] | None]
+
+
+class Refused(Exception):
+    """The webhook named an alert the service will not investigate; the message says why."""
+
+
+def prometheus_verifier(
+    fetch_alerts: Callable[[], list[dict[str, Any]]], dedup_labels: tuple[str, ...]
+) -> Verifier:
+    """A Verifier backed by Prometheus's /api/v1/alerts. Fails closed: if Prometheus cannot be
+    read, nothing is confirmed (the agent could not investigate without it anyway)."""
+
+    def verify(alert: str, labels: dict[str, str]) -> dict[str, str] | None:
+        try:
+            alerts = fetch_alerts()
+        except Exception as e:
+            raise Refused(f"could not confirm {alert} with Prometheus: {type(e).__name__}") from e
+        for a in alerts:
+            got = {str(k): str(v) for k, v in a.get("labels", {}).items()}
+            if (
+                a.get("state") == "firing"
+                and got.get("alertname") == alert
+                and got.get("severity") == "page"
+                and all(got.get(k, "") == labels.get(k, "") for k in dedup_labels)
+            ):
+                notes = {str(k): str(v) for k, v in a.get("annotations", {}).items()}
+                return {**got, **notes}
+        return None
+
+    return verify
+
 
 class Service:
     def __init__(
@@ -85,11 +127,17 @@ class Service:
         approval_timeout_s: float = 600,
         approval_token: str | None = None,
         dedup_labels: tuple[str, ...] = DEDUP_LABELS,
+        verify: Verifier | None = None,
+        alerts_token: str | None = None,
+        max_open_incidents: int = 5,
     ) -> None:
         self.factory = factory
         self.approval_timeout_s = approval_timeout_s
         self.approval_token = approval_token or None
         self.dedup_labels = dedup_labels
+        self.verify = verify
+        self.alerts_token = alerts_token or None
+        self.max_open_incidents = max_open_incidents
         self.incidents: dict[str, Incident] = {}
         self.approvals: dict[str, PendingApproval] = {}
         self._ids = itertools.count(1)
@@ -97,14 +145,20 @@ class Service:
         self.threads: list[threading.Thread] = []
 
     def open(self, alert: str, labels: dict[str, str]) -> Incident | None:
+        """Open an incident, or None for a duplicate of one still open. Raises Refused when the
+        alert is not confirmed firing or too many incidents are open."""
+        if self.verify is not None:
+            confirmed = self.verify(alert, labels)
+            if confirmed is None:
+                raise Refused(f"{alert} is not firing in Prometheus")
+            labels = confirmed
         key = self._key(alert, labels)
         with self._lock:
-            for inc in self.incidents.values():  # one investigation per alert at a time
-                if self._key(inc.alert, inc.labels) == key and inc.status not in (
-                    "closed",
-                    "failed",
-                ):
-                    return None
+            live = [i for i in self.incidents.values() if i.status not in ("closed", "failed")]
+            if any(self._key(i.alert, i.labels) == key for i in live):
+                return None  # one investigation per alert at a time
+            if len(live) >= self.max_open_incidents:
+                raise Refused(f"{len(live)} incidents already open (max {self.max_open_incidents})")
             inc = Incident(f"inc-{next(self._ids)}", alert, labels, EventLog())
             self.incidents[inc.id] = inc
         t = threading.Thread(target=self._investigate, args=(inc,), daemon=True)
@@ -117,13 +171,19 @@ class Service:
 
     def _investigate(self, inc: Incident) -> None:
         def approver(p: Proposal) -> bool:
-            pending = PendingApproval(f"{inc.id}-a{len(self.approvals) + 1}", inc.id, p)
-            self.approvals[pending.id] = pending
-            inc.status = "awaiting-approval"
-            pending.done.wait(self.approval_timeout_s)
-            inc.status = "investigating"
-            p.approved_by = pending.approved_by
-            return pending.approved
+            with self._lock:
+                n = sum(1 for a in self.approvals.values() if a.incident_id == inc.id) + 1
+                pending = PendingApproval(f"{inc.id}-a{n}", inc.id, p)
+                self.approvals[pending.id] = pending
+                inc.status = "awaiting-approval"
+            answered = pending.done.wait(self.approval_timeout_s)
+            with self._lock:  # an answer racing the timeout either lands whole or is refused
+                if not answered and not pending.done.is_set():
+                    pending.timed_out, pending.approved = True, False
+                    pending.done.set()
+                inc.status = "investigating"
+                p.approved_by = pending.approved_by
+                return pending.approved
 
         try:
             inc.result = self.factory(inc.events, approver, inc).run(inc.alert, inc.labels)
@@ -139,37 +199,66 @@ class Service:
             given.strip().encode(), self.approval_token.encode()
         )
 
-    def answer(self, approval_id: str, approve: bool, by: str | None = None) -> PendingApproval:
-        pending = self.approvals.get(approval_id)
-        if pending is None:
-            raise KeyError(approval_id)
-        if pending.done.is_set():
-            raise ValueError("already answered or timed out")
-        pending.approved = approve
-        pending.approved_by = (by or "").strip()[:80] or (
-            "token-holder" if self.approval_token else "anonymous"
+    def alerts_authorized(self, authorization: str | None) -> bool:
+        if self.alerts_token is None:
+            return True
+        scheme, _, given = (authorization or "").partition(" ")
+        return scheme.lower() == "bearer" and hmac.compare_digest(
+            given.strip().encode(), self.alerts_token.encode()
         )
-        pending.done.set()
-        return pending
+
+    def answer(self, approval_id: str, approve: bool, by: str | None = None) -> PendingApproval:
+        with self._lock:
+            pending = self.approvals.get(approval_id)
+            if pending is None:
+                raise KeyError(approval_id)
+            if pending.timed_out:
+                raise ValueError("timed out: it was already treated as declined")
+            if pending.done.is_set():
+                raise ValueError("already answered")
+            pending.approved = approve
+            pending.approved_by = (by or "").strip()[:80] or (
+                "token-holder" if self.approval_token else "anonymous"
+            )
+            pending.done.set()
+            return pending
+
+    def snapshot(self) -> tuple[list[Incident], list[PendingApproval]]:
+        """Copies to read from while worker threads keep adding."""
+        with self._lock:
+            return list(self.incidents.values()), list(self.approvals.values())
 
 
 def create_app(service: Service) -> FastAPI:
     app = FastAPI(title="watchstander")
 
     @app.post("/alerts")
-    def alerts(hook: AlertmanagerWebhook) -> dict[str, list[str]]:
-        opened = []
+    def alerts(
+        hook: AlertmanagerWebhook, authorization: str | None = Header(None)
+    ) -> dict[str, list[str]]:
+        if not service.alerts_authorized(authorization):
+            raise HTTPException(401, "alerts token missing or wrong")
+        opened, refused = [], []
         for a in hook.alerts:
             if a.status != "firing" or a.labels.get("severity") != "page":
                 continue
-            inc = service.open(a.labels.get("alertname", "unknown"), {**a.labels, **a.annotations})
+            name = a.labels.get("alertname", "unknown")
+            try:
+                inc = service.open(name, {**a.labels, **a.annotations})
+            except Refused as e:
+                refused.append(str(e))
+                continue
             if inc:
                 opened.append(inc.id)
-        return {"opened": opened}
+        return {"opened": opened, "refused": refused}
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
 
     @app.get("/incidents")
     def incidents() -> list[dict[str, Any]]:
-        return [_summary(i) for i in service.incidents.values()]
+        return [_summary(i) for i in service.snapshot()[0]]
 
     @app.get("/incidents/{incident_id}")
     def incident(incident_id: str) -> dict[str, Any]:
@@ -194,10 +283,11 @@ def create_app(service: Service) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def page() -> str:
+        all_incidents, all_approvals = service.snapshot()
         rows = "".join(
             f"<tr><td>{html.escape(i.id)}</td><td>{html.escape(i.alert)}</td>"
             f"<td>{html.escape(i.status)}</td><td>{html.escape(_diag(i))}</td></tr>"
-            for i in service.incidents.values()
+            for i in all_incidents
         )
         pending = "".join(
             f"<li><b>{html.escape(p.proposal.kind)}</b> on {html.escape(str(p.proposal.target))}"
@@ -206,7 +296,7 @@ def create_app(service: Service) -> FastAPI:
             f"incident {html.escape(p.incident_id)}</small> "
             f"<button onclick=\"answer('{p.id}', true)\">approve</button> "
             f"<button onclick=\"answer('{p.id}', false)\">decline</button></li>"
-            for p in service.approvals.values()
+            for p in all_approvals
             if not p.done.is_set()
         )
         return _PAGE.format(

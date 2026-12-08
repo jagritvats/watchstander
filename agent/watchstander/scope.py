@@ -309,6 +309,8 @@ class Scope(_Strict):
     recovery_timeout_seconds: float = Field(120, gt=0)
     recovery: RecoverySettings = RecoverySettings()
     approval_timeout_seconds: float = Field(600, gt=0)
+    #: Incidents investigated at once; more are refused (each has its own model budget).
+    max_open_incidents: int = Field(5, ge=1)
     #: Alerts are one incident when these labels agree (alertname always counts).
     dedup_labels: tuple[str, ...] = ("service", "namespace")
 
