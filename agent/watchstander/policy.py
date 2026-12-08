@@ -28,6 +28,7 @@ exactly. Further restrictions (limits, cooldowns, freezes, your own rules) are l
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -83,6 +84,9 @@ def decide(
     mode: Mode,
     executable: frozenset[str] | None = None,
     scope: Scope | None = None,
+    *,
+    namespace: str | None = None,
+    labels: Mapping[str, str] | None = None,
 ) -> Verdict:
     if scope is None:
         from watchstander.scope import DEFAULT_SCOPE as scope
@@ -100,7 +104,7 @@ def decide(
         return Verdict("deny", tier, f"{kind} is irreversible; only a human does that, by hand")
     if not scope.enabled(kind):
         return Verdict("deny", tier, f"{kind} is switched off in this scope")
-    t = scope.target(target)
+    t = scope.target(target, namespace=namespace, labels=labels)
     if t is None:
         return Verdict("deny", tier, f"target {target!r} is not something the agent may change")
     if not t.allows(kind):

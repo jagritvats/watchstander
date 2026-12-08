@@ -295,10 +295,12 @@ def describe(scope: Scope, rule_names: tuple[str, ...] = ()) -> dict[str, Any]:
     proposable = scope.proposable(SUPPORTED)
     return {
         "namespace": scope.namespace,
+        "namespaces": list(scope.all_namespaces),
         "mode": scope.mode,
         "targets": [
             {
-                "name": t.name,
+                "name": t.label,
+                "namespace": t.namespace or scope.namespace,
                 "actions": [k for k in proposable if t.allows(k)],
                 "mode": narrower(scope.mode, t.mode),
                 "replicas": f"{t.replicas.min}..{t.replicas.max}",

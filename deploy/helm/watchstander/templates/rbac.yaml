@@ -2,12 +2,15 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: watchstander
+{{- $defaultNs := .Values.scope.namespace }}
+{{- $namespaces := .Values.scope.namespaces | default (list $defaultNs) }}
+{{- range $ns := $namespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: watchstander
-  namespace: {{ .Values.scope.namespace }}
+  namespace: {{ $ns }}
 rules:
   # Read what an on-call engineer reads. No secrets.
   - apiGroups: [""]
@@ -22,27 +25,38 @@ rules:
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
     verbs: [get, list]
-  {{- if ne .Values.scope.mode "read-only" }}
+  {{- if ne $.Values.scope.mode "read-only" }}
   {{- $deps := list }}
   {{- $sts := list }}
+  {{- $depSelector := false }}
+  {{- $stsSelector := false }}
   {{- $cms := list }}
   {{- $hpas := list }}
   {{- $allowDeletePod := false }}
   {{- $allowDlqJob := false }}
-  {{- range .Values.scope.targets }}
-  {{- if ne (default "" .mode) "read-only" }}
+  {{- range $.Values.scope.targets }}
+  {{- $tns := default $defaultNs .namespace }}
+  {{- if and (eq $tns $ns) (ne (default "" .mode) "read-only") }}
   {{- $kind := default "Deployment" .kind }}
+  {{- if .selector }}
+  {{- if eq $kind "StatefulSet" }}
+  {{- $stsSelector = true }}
+  {{- else }}
+  {{- $depSelector = true }}
+  {{- end }}
+  {{- else if .name }}
   {{- if eq $kind "StatefulSet" }}
   {{- $sts = append $sts .name }}
   {{- else }}
   {{- $deps = append $deps .name }}
+  {{- end }}
   {{- end }}
   {{- if .configmap }}
   {{- $cms = append $cms .configmap.name }}
   {{- end }}
   {{- if .hpa }}
   {{- $hpas = append $hpas .hpa }}
-  {{- else if and .actions (has "hpa-bounds" .actions) }}
+  {{- else if and .actions (has "hpa-bounds" .actions) .name }}
   {{- $hpas = append $hpas .name }}
   {{- end }}
   {{- if and .actions (has "delete-pod" .actions) }}
@@ -53,12 +67,18 @@ rules:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if and .Values.scope.kinds (hasKey .Values.scope.kinds "delete-pod") }}
-  {{- if (index .Values.scope.kinds "delete-pod").enabled }}
+  {{- if and $.Values.scope.kinds (hasKey $.Values.scope.kinds "delete-pod") }}
+  {{- if (index $.Values.scope.kinds "delete-pod").enabled }}
   {{- $allowDeletePod = true }}
   {{- end }}
   {{- end }}
-  {{- if $deps }}
+  {{- if $depSelector }}
+  # Selector-based Deployment target: Kubernetes RBAC cannot filter by label selector, so this
+  # grants kind-level patch/update and the agent checks live labels before acting (weaker lock).
+  - apiGroups: [apps]
+    resources: [deployments, deployments/scale]
+    verbs: [patch, update]
+  {{- else if $deps }}
   # Act on Deployment targets listed in the scope only.
   - apiGroups: [apps]
     resources: [deployments, deployments/scale]
@@ -68,7 +88,12 @@ rules:
       {{- end }}
     verbs: [patch, update]
   {{- end }}
-  {{- if $sts }}
+  {{- if $stsSelector }}
+  # Selector-based StatefulSet target (weaker lock: agent checks live labels before acting).
+  - apiGroups: [apps]
+    resources: [statefulsets, statefulsets/scale]
+    verbs: [patch, update]
+  {{- else if $sts }}
   # Act on StatefulSet targets listed in the scope only.
   - apiGroups: [apps]
     resources: [statefulsets, statefulsets/scale]
@@ -113,7 +138,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: watchstander
-  namespace: {{ .Values.scope.namespace }}
+  namespace: {{ $ns }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -121,4 +146,5 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: watchstander
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

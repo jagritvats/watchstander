@@ -52,9 +52,14 @@ def system_prompt(scope: Scope = DEFAULT_SCOPE) -> str:
     """The system prompt for a scope. The default scope gives the original prompt byte for byte,
     so recorded runs still replay."""
     sys = scope.system
-    return _TEMPLATE.format(
-        summary=sys.summary, namespace=scope.namespace, description=sys.description
-    ).format(components=", ".join(sys.diagnosable))
+    ns = (
+        ", ".join(scope.all_namespaces)
+        if len(scope.all_namespaces) > 1
+        else scope.all_namespaces[0]
+    )
+    return _TEMPLATE.format(summary=sys.summary, namespace=ns, description=sys.description).format(
+        components=", ".join(sys.diagnosable)
+    )
 
 
 SYSTEM = system_prompt().replace(", ".join(DEFAULT_SCOPE.system.diagnosable), "{components}")
@@ -264,6 +269,12 @@ class Investigator:
                     "type": "integer",
                     "description": "hpa-bounds only: maximum replicas",
                 }
+            if len(self.scope.all_namespaces) > 1:
+                params["namespace"] = {
+                    "type": "string",
+                    "enum": list(self.scope.all_namespaces),
+                    "description": "target namespace",
+                }
             params["recommended_action"] = {
                 "type": "string",
                 "description": "escalate only: recommended human remediation step",
@@ -313,6 +324,7 @@ class Investigator:
         value: str | None = None,
         min_replicas: int | None = None,
         max_replicas: int | None = None,
+        namespace: str | None = None,
     ) -> str:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
@@ -328,8 +340,14 @@ class Investigator:
             "value": value,
             "min_replicas": min_replicas,
             "max_replicas": max_replicas,
+            "namespace": namespace,
         }
         params: dict[str, Any] = {k: val for k, val in extra.items() if val is not None}
+        live_labels = None
+        if self.scope.has_selectors and self.scope.target(target, namespace=namespace) is None:
+            resolver = getattr(self.executor, "resolve_labels", None)
+            if callable(resolver):
+                live_labels = resolver(target, namespace)
         v = self.policy.decide(
             kind,
             target,
@@ -338,6 +356,8 @@ class Investigator:
             params=params,
             incident=self.incident_id,
             history=self.history,
+            namespace=namespace,
+            labels=live_labels,
         )
         p = Proposal(kind, target, reason, tuple(evidence_ids), v.tier, v.decision, v.reason)
         p.params = params

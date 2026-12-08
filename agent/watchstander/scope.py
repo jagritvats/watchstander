@@ -21,11 +21,20 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .policy import CATALOG, MODES, TARGETS, Mode
 from .tools.kube import KINDS
@@ -125,10 +134,32 @@ class DlqJob(_Strict):
     command: tuple[str, ...] = ()
 
 
-class Target(_Strict):
-    """A workload (Deployment or StatefulSet) the agent may change, and how."""
+class LabelSelector(_Strict):
+    """Select workloads by Kubernetes labels (weaker RBAC lock than resourceNames)."""
 
-    name: str
+    match_labels: dict[str, str] = Field(
+        validation_alias=AliasChoices("match_labels", "matchLabels")
+    )
+
+    @field_validator("match_labels")
+    @classmethod
+    def _non_empty_labels(cls, v: dict[str, str]) -> dict[str, str]:
+        if not v:
+            raise ValueError("selector.match_labels must contain at least one label")
+        return v
+
+    def matches(self, labels: Mapping[str, str] | None) -> bool:
+        if not labels:
+            return False
+        return all(labels.get(k) == val for k, val in self.match_labels.items())
+
+
+class Target(_Strict):
+    """A workload (Deployment or StatefulSet) the agent may change, by name or label selector."""
+
+    name: str | None = None
+    selector: LabelSelector | None = None
+    namespace: str | None = None
     kind: WorkloadKind = "Deployment"
     #: Kinds allowed on this target. None: every enabled kind.
     actions: tuple[str, ...] | None = None
@@ -142,13 +173,32 @@ class Target(_Strict):
 
     @field_validator("name")
     @classmethod
-    def _valid_name(cls, v: str) -> str:
-        return _k8s_name(v)
+    def _valid_name(cls, v: str | None) -> str | None:
+        return _k8s_name(v) if v is not None else None
+
+    @field_validator("namespace")
+    @classmethod
+    def _valid_target_ns(cls, v: str | None) -> str | None:
+        return _k8s_name(v) if v is not None else None
 
     @field_validator("hpa")
     @classmethod
     def _valid_hpa(cls, v: str | None) -> str | None:
         return _k8s_name(v) if v is not None else None
+
+    @model_validator(mode="after")
+    def _name_or_selector(self) -> Target:
+        if (self.name is None) == (self.selector is None):
+            raise ValueError("each target must set exactly one of 'name' or 'selector'")
+        return self
+
+    @property
+    def label(self) -> str:
+        if self.name is not None:
+            return self.name
+        assert self.selector is not None
+        pairs = ",".join(f"{k}={v}" for k, v in sorted(self.selector.match_labels.items()))
+        return f"selector({pairs})"
 
     @field_validator("actions")
     @classmethod
@@ -232,6 +282,8 @@ class PolicySettings(_Strict):
     #: Python rules, "package.module:attr" (a @rule function or a factory(scope) -> rules).
     #: They run inside the agent: list only code you trust.
     plugins: tuple[str, ...] = ()
+    #: Auto-discover installed packages exposing the `watchstander.rules` entry-point group.
+    load_entry_points: bool = True
 
     @field_validator("plugins")
     @classmethod
@@ -293,6 +345,8 @@ RbacMismatchPolicy = Literal["refuse", "read-only"]
 class Scope(_Strict):
     version: Literal[1] = 1
     namespace: str = "shop"
+    #: Optional list of namespaces when guarding more than one; defaults to `(namespace,)`.
+    namespaces: tuple[str, ...] | None = None
     mode: Mode = "approve-all"
     kinds: dict[str, KindSettings] = {}
     targets: tuple[Target, ...] = tuple(Target(name=t) for t in sorted(TARGETS))
@@ -316,6 +370,31 @@ class Scope(_Strict):
     def _valid_namespace(cls, v: str) -> str:
         return _k8s_name(v)
 
+    @field_validator("namespaces")
+    @classmethod
+    def _valid_namespaces(cls, v: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if v is None:
+            return None
+        if not v:
+            raise ValueError("namespaces must not be empty")
+        for ns in v:
+            _k8s_name(ns)
+        return v
+
+    @property
+    def all_namespaces(self) -> tuple[str, ...]:
+        return self.namespaces if self.namespaces is not None else (self.namespace,)
+
+    @model_validator(mode="after")
+    def _targets_in_namespaces(self) -> Scope:
+        allowed = set(self.all_namespaces)
+        for t in self.targets:
+            if t.namespace is not None and t.namespace not in allowed:
+                raise ValueError(
+                    f"target {t.label} namespace {t.namespace!r} is not in {sorted(allowed)}"
+                )
+        return self
+
     @field_validator("kinds")
     @classmethod
     def _kinds(cls, v: dict[str, KindSettings]) -> dict[str, KindSettings]:
@@ -334,8 +413,8 @@ class Scope(_Strict):
     @field_validator("targets")
     @classmethod
     def _unique(cls, v: tuple[Target, ...]) -> tuple[Target, ...]:
-        names = [t.name for t in v]
-        dup = sorted({n for n in names if names.count(n) > 1})
+        keys = [(t.namespace, t.name) for t in v if t.name is not None]
+        dup = sorted({n for _, n in keys if keys.count((_, n)) > 1})
         if dup:
             raise ValueError(f"targets listed twice: {', '.join(dup)}")
         return v
@@ -351,14 +430,38 @@ class Scope(_Strict):
         s = self.kinds.get(kind)
         return s is None or s.enabled is not False
 
-    def target(self, name: str | None) -> Target | None:
+    def target(
+        self,
+        name: str | None,
+        *,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+    ) -> Target | None:
         if name is None:
             return None
-        return next((t for t in self.targets if t.name == name), None)
+        for t in self.targets:
+            if t.name != name:
+                continue
+            if namespace is not None and (t.namespace or self.namespace) != namespace:
+                continue
+            return t
+        if labels:
+            for t in self.targets:
+                if t.selector is None:
+                    continue
+                if namespace is not None and (t.namespace or self.namespace) != namespace:
+                    continue
+                if t.selector.matches(labels):
+                    return t
+        return None
+
+    @property
+    def has_selectors(self) -> bool:
+        return any(t.selector is not None for t in self.targets)
 
     @property
     def target_names(self) -> tuple[str, ...]:
-        return tuple(t.name for t in self.targets)
+        return tuple(t.label for t in self.targets)
 
     def proposable(self, executable: frozenset[str] | None = None) -> tuple[str, ...]:
         """Kinds worth offering the model: enabled, below tier 3, allowed on some target, and

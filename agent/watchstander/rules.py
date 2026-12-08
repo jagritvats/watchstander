@@ -35,6 +35,7 @@ Where rules come from, in order:
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -285,20 +286,36 @@ def declarative(spec: RuleSpec) -> Rule:
     return check
 
 
+def _coerce_plugin_obj(obj: Any, scope: Scope, source: str) -> list[Rule]:
+    if getattr(obj, "is_watchstander_rule", False):
+        return [obj]
+    if not callable(obj):
+        raise TypeError(f"plugin {source} is neither a @rule nor a factory")
+    made = obj(scope)
+    rules = [made] if getattr(made, "is_watchstander_rule", False) else list(made)
+    for r in rules:
+        if not getattr(r, "is_watchstander_rule", False):
+            raise TypeError(f"plugin {source} returned {r!r}, which is not a @rule")
+    return rules
+
+
 def load_plugin(ref: str, scope: Scope) -> list[Rule]:
     mod_name, _, attr = ref.partition(":")
     obj: Any = importlib.import_module(mod_name)
     for part in attr.split("."):
         obj = getattr(obj, part)
-    if getattr(obj, "is_watchstander_rule", False):
-        return [obj]
-    if not callable(obj):
-        raise TypeError(f"plugin {ref} is neither a @rule nor a factory")
-    made = obj(scope)
-    rules = [made] if getattr(made, "is_watchstander_rule", False) else list(made)
-    for r in rules:
-        if not getattr(r, "is_watchstander_rule", False):
-            raise TypeError(f"plugin {ref} returned {r!r}, which is not a @rule")
+    return _coerce_plugin_obj(obj, scope, ref)
+
+
+ENTRY_POINT_GROUP = "watchstander.rules"
+
+
+def load_entry_point_rules(scope: Scope, *, group: str = ENTRY_POINT_GROUP) -> list[Rule]:
+    """Load rules shipped by installed packages under the `watchstander.rules` entry-point group."""
+    rules: list[Rule] = []
+    eps = importlib.metadata.entry_points(group=group)
+    for ep in sorted(eps, key=lambda e: e.name):
+        rules += _coerce_plugin_obj(ep.load(), scope, f"entry-point {group}:{ep.name}")
     return rules
 
 
@@ -348,8 +365,18 @@ class Policy:
         params: Mapping[str, Any] | None = None,
         incident: str = "",
         history: ActionHistory | None = None,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> Verdict:
-        core = decide(kind, target, mode, executable, self.scope)
+        core = decide(
+            kind,
+            target,
+            mode,
+            executable,
+            self.scope,
+            namespace=namespace,
+            labels=labels,
+        )
         if core.decision == "deny" or core.tier == 0:
             return core
         done, busy = history.snapshot() if history is not None else ((), {})
@@ -427,6 +454,8 @@ class PolicyBuilder:
         if self._builtin:
             rules += builtin_rules(self.scope)
         if self._plugins:
+            if self.scope.policy.load_entry_points:
+                rules += load_entry_point_rules(self.scope)
             for ref in self.scope.policy.plugins:
                 rules += load_plugin(ref, self.scope)
         rules += self._rules

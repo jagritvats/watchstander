@@ -140,35 +140,62 @@ class KubeExecutor:
     )
     _job_seq: int = field(default=0, repr=False)
 
-    def _target(self, p: Proposal, what: str) -> Target:
-        t = self.scope.target(p.target)
+    def resolve_labels(
+        self, target: str, namespace: str | None = None, *, kind: str = "Deployment"
+    ) -> dict[str, str] | None:
+        """Fetch live metadata.labels for a workload (used to verify selector-based targets)."""
+        try:
+            ref = f"{kind.lower()}/{name_ok(target)}"
+            raw = self._k_out("get", ref, "-o", "json", namespace=namespace)
+            obj = json.loads(raw)
+        except Exception:
+            return None
+        labels = obj.get("metadata", {}).get("labels")
+        return dict(labels) if isinstance(labels, dict) else {}
+
+    def _resolve_target(self, p: Proposal, what: str) -> tuple[Target, str, str]:
+        req_ns = p.params.get("namespace")
+        ns_filter = str(req_ns) if isinstance(req_ns, str) and req_ns else None
+        t = self.scope.target(p.target, namespace=ns_filter)
+        if t is None and self.scope.has_selectors and p.target:
+            for cand_kind in ("Deployment", "StatefulSet"):
+                live = self.resolve_labels(p.target, ns_filter or self.namespace, kind=cand_kind)
+                if live is not None:
+                    cand = self.scope.target(
+                        p.target, namespace=ns_filter or self.namespace, labels=live
+                    )
+                    if cand is not None and cand.kind == cand_kind:
+                        t = cand
+                        break
         tier = max(CATALOG.get(p.kind, 99), self.scope.tier_of(p.kind))
         if tier >= 3 or t is None or not t.allows(p.kind):
             raise PermissionError(f"refusing {what}{p.kind} on {p.target}")
+        wname = name_ok(t.name or str(p.target or ""))
         if p.kind in ("rollback-deployment", "scale-deployment") and t.kind != "Deployment":
-            raise PermissionError(f"refusing {what}{p.kind} on {t.kind}/{t.name}")
-        return t
+            raise PermissionError(f"refusing {what}{p.kind} on {t.kind}/{wname}")
+        ns = t.namespace or ns_filter or self.namespace
+        return t, wname, ns
 
-    def _ref(self, t: Target) -> str:
-        return f"{t.kind.lower()}/{name_ok(t.name)}"
+    def _ref(self, t: Target, wname: str) -> str:
+        return f"{t.kind.lower()}/{name_ok(wname)}"
 
     def _replicas(self, p: Proposal, t: Target) -> int:
         wanted = p.params.get("replicas", self.replicas)
         return max(t.replicas.min, min(int(wanted), t.replicas.max))
 
-    def _config_args(self, p: Proposal, t: Target) -> tuple[str, str, str]:
+    def _config_args(self, p: Proposal, t: Target, wname: str) -> tuple[str, str, str]:
         if t.configmap is None:
-            raise PermissionError(f"refusing set-config on {t.name}: no configmap in scope")
+            raise PermissionError(f"refusing set-config on {wname}: no configmap in scope")
         key = p.params.get("key")
         val = p.params.get("value")
         if not isinstance(key, str) or key not in t.configmap.allowed_keys:
-            raise PermissionError(f"refusing set-config key {key!r} on {t.name}")
+            raise PermissionError(f"refusing set-config key {key!r} on {wname}")
         if not isinstance(val, str):
             raise ValueError("set-config requires a string value")
         return name_ok(t.configmap.name), key, val
 
-    def _hpa_patch_spec(self, p: Proposal, t: Target) -> tuple[str, dict[str, int]]:
-        hpa = name_ok(t.hpa or t.name)
+    def _hpa_patch_spec(self, p: Proposal, t: Target, wname: str) -> tuple[str, dict[str, int]]:
+        hpa = name_ok(t.hpa or wname)
         spec: dict[str, int] = {}
         for param_key, k8s_key in (
             ("min_replicas", "minReplicas"),
@@ -180,7 +207,7 @@ class KubeExecutor:
             n = int(val)
             if not t.replicas.min <= n <= t.replicas.max:
                 raise PermissionError(
-                    f"{param_key}={n} is outside {t.name}'s bounds "
+                    f"{param_key}={n} is outside {wname}'s bounds "
                     f"{t.replicas.min}..{t.replicas.max}"
                 )
             spec[k8s_key] = n
@@ -195,38 +222,38 @@ class KubeExecutor:
         return hpa, spec
 
     def _dlq_job_args(
-        self, p: Proposal, t: Target, *, seq: int | None = None
+        self, p: Proposal, t: Target, wname: str, *, seq: int | None = None
     ) -> tuple[str, list[str]]:
         if t.dlq_job is None:
-            raise PermissionError(f"refusing replay-dlq on {t.name}: no dlq_job in scope")
+            raise PermissionError(f"refusing replay-dlq on {wname}: no dlq_job in scope")
         n = self._job_seq + 1 if seq is None else seq
-        job = name_ok(f"{t.name}-dlq-replay-{n}")
+        job = name_ok(f"{wname}-dlq-replay-{n}")
         args = ["create", "job", job, f"--image={t.dlq_job.image}"]
         if t.dlq_job.command:
             args += ["--", *t.dlq_job.command]
         return job, args
 
-    def _verify_pod_owner(self, pod: str, t: Target) -> None:
-        raw = self._k_out("get", f"pod/{pod}", "-o", "json")
+    def _verify_pod_owner(self, pod: str, t: Target, wname: str, ns: str) -> None:
+        raw = self._k_out("get", f"pod/{pod}", "-o", "json", namespace=ns)
         obj = json.loads(raw)
         owners = obj.get("metadata", {}).get("ownerReferences") or []
         if t.kind == "StatefulSet":
-            if any(o.get("kind") == "StatefulSet" and o.get("name") == t.name for o in owners):
+            if any(o.get("kind") == "StatefulSet" and o.get("name") == wname for o in owners):
                 return
-            raise PermissionError(f"pod {pod} is not owned by StatefulSet/{t.name}")
+            raise PermissionError(f"pod {pod} is not owned by StatefulSet/{wname}")
         for owner in owners:
             if owner.get("kind") == "ReplicaSet" and owner.get("name"):
-                rs_raw = self._k_out("get", f"replicaset/{name_ok(owner['name'])}", "-o", "json")
+                rs_raw = self._k_out(
+                    "get", f"replicaset/{name_ok(owner['name'])}", "-o", "json", namespace=ns
+                )
                 rs = json.loads(rs_raw)
                 rs_owners = rs.get("metadata", {}).get("ownerReferences") or []
-                if any(
-                    o.get("kind") == "Deployment" and o.get("name") == t.name for o in rs_owners
-                ):
+                if any(o.get("kind") == "Deployment" and o.get("name") == wname for o in rs_owners):
                     return
-        raise PermissionError(f"pod {pod} is not owned by Deployment/{t.name}")
+        raise PermissionError(f"pod {pod} is not owned by Deployment/{wname}")
 
     def _resources_plan(
-        self, p: Proposal, t: Target, ref: str
+        self, p: Proposal, t: Target, ref: str, ns: str
     ) -> tuple[str, dict[str, str], dict[str, str]]:
         req_limits: dict[str, str] = {}
         if p.params.get("memory"):
@@ -238,7 +265,7 @@ class KubeExecutor:
         if not req_limits:
             raise ValueError("set-resources requires memory and/or cpu limit")
 
-        obj = json.loads(self._k_out("get", ref, "-o", "json"))
+        obj = json.loads(self._k_out("get", ref, "-o", "json", namespace=ns))
         containers = obj.get("spec", {}).get("template", {}).get("spec", {}).get("containers") or []
         if not containers:
             raise RuntimeError(f"{ref} has no containers")
@@ -277,8 +304,8 @@ class KubeExecutor:
     def _format_limits(self, limits: dict[str, str]) -> str:
         return ",".join(f"{k}={v}" for k, v in sorted(limits.items()))
 
-    def _mutate_args(self, p: Proposal, t: Target) -> list[str]:
-        ref = self._ref(t)
+    def _mutate_args(self, p: Proposal, t: Target, wname: str) -> list[str]:
+        ref = self._ref(t, wname)
         if p.kind == "rollout-restart":
             return ["rollout", "restart", ref]
         if p.kind == "rollback-deployment":
@@ -291,11 +318,11 @@ class KubeExecutor:
         if p.kind == "pause-traffic":
             return ["scale", ref, "--replicas=0"]
         if p.kind == "set-config":
-            cm, key, val = self._config_args(p, t)
+            cm, key, val = self._config_args(p, t, wname)
             patch = json.dumps({"data": {key: val}})
             return ["patch", f"configmap/{cm}", "--type=merge", "-p", patch]
         if p.kind == "hpa-bounds":
-            hpa, spec = self._hpa_patch_spec(p, t)
+            hpa, spec = self._hpa_patch_spec(p, t, wname)
             return [
                 "patch",
                 f"horizontalpodautoscaler/{hpa}",
@@ -304,7 +331,7 @@ class KubeExecutor:
                 json.dumps({"spec": spec}),
             ]
         if p.kind == "replay-dlq":
-            _, args = self._dlq_job_args(p, t)
+            _, args = self._dlq_job_args(p, t, wname)
             return args
         if p.kind == "set-resources":
             limits: dict[str, str] = {}
@@ -320,21 +347,21 @@ class KubeExecutor:
         raise NotImplementedError(f"no executor for {p.kind}")
 
     def command(self, p: Proposal) -> str:
-        t = self._target(p, "")
-        return shlex.join([*kubectl_base(self.context, self.namespace), *self._mutate_args(p, t)])
+        t, wname, ns = self._resolve_target(p, "")
+        return shlex.join([*kubectl_base(self.context, ns), *self._mutate_args(p, t, wname)])
 
     def dry_run(self, p: Proposal) -> DryRunResult:
-        t = self._target(p, "dry-run of ")
-        ref = self._ref(t)
+        t, wname, ns = self._resolve_target(p, "dry-run of ")
+        ref = self._ref(t, wname)
         if p.kind == "delete-pod":
             pod = name_ok(str(p.params.get("pod") or ""))
-            self._verify_pod_owner(pod, t)
+            self._verify_pod_owner(pod, t, wname, ns)
             args = ["delete", f"pod/{pod}"]
-            cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
-            after = self._k_out(*args, "--dry-run=server", "-o", "yaml")
+            cmd_str = shlex.join([*kubectl_base(self.context, ns), *args])
+            after = self._k_out(*args, "--dry-run=server", "-o", "yaml", namespace=ns)
             return DryRunResult(command=cmd_str, diff=_yaml_diff(after, "", label=f"pod/{pod}"))
         if p.kind == "set-resources":
-            cname, _, req_limits = self._resources_plan(p, t, ref)
+            cname, _, req_limits = self._resources_plan(p, t, ref, ns)
             args = [
                 "set",
                 "resources",
@@ -343,76 +370,77 @@ class KubeExecutor:
                 cname,
                 f"--limits={self._format_limits(req_limits)}",
             ]
-            cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
-            before = self._k_out("get", ref, "-o", "yaml")
-            after = self._k_out(*args, "--dry-run=server", "-o", "yaml")
+            cmd_str = shlex.join([*kubectl_base(self.context, ns), *args])
+            before = self._k_out("get", ref, "-o", "yaml", namespace=ns)
+            after = self._k_out(*args, "--dry-run=server", "-o", "yaml", namespace=ns)
             return DryRunResult(command=cmd_str, diff=_yaml_diff(before, after, label=ref))
         if p.kind == "set-config":
-            cm, _, _ = self._config_args(p, t)
-            args = self._mutate_args(p, t)
-            cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
-            before = self._k_out("get", f"configmap/{cm}", "-o", "yaml")
-            after = self._k_out(*args, "--dry-run=server", "-o", "yaml")
+            cm, _, _ = self._config_args(p, t, wname)
+            args = self._mutate_args(p, t, wname)
+            cmd_str = shlex.join([*kubectl_base(self.context, ns), *args])
+            before = self._k_out("get", f"configmap/{cm}", "-o", "yaml", namespace=ns)
+            after = self._k_out(*args, "--dry-run=server", "-o", "yaml", namespace=ns)
             return DryRunResult(
                 command=cmd_str, diff=_yaml_diff(before, after, label=f"configmap/{cm}")
             )
         if p.kind == "hpa-bounds":
-            hpa, _ = self._hpa_patch_spec(p, t)
-            args = self._mutate_args(p, t)
-            cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
-            before = self._k_out("get", f"horizontalpodautoscaler/{hpa}", "-o", "yaml")
-            after = self._k_out(*args, "--dry-run=server", "-o", "yaml")
+            hpa, _ = self._hpa_patch_spec(p, t, wname)
+            args = self._mutate_args(p, t, wname)
+            cmd_str = shlex.join([*kubectl_base(self.context, ns), *args])
+            before = self._k_out(
+                "get", f"horizontalpodautoscaler/{hpa}", "-o", "yaml", namespace=ns
+            )
+            after = self._k_out(*args, "--dry-run=server", "-o", "yaml", namespace=ns)
             return DryRunResult(
                 command=cmd_str,
                 diff=_yaml_diff(before, after, label=f"horizontalpodautoscaler/{hpa}"),
             )
         if p.kind == "replay-dlq":
-            job, args = self._dlq_job_args(p, t)
-            cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
-            # Flags must come before "--" if a command is supplied.
+            job, args = self._dlq_job_args(p, t, wname)
+            cmd_str = shlex.join([*kubectl_base(self.context, ns), *args])
             if "--" in args:
                 idx = args.index("--")
                 dry_args = [*args[:idx], "--dry-run=server", "-o", "yaml", *args[idx:]]
             else:
                 dry_args = [*args, "--dry-run=server", "-o", "yaml"]
-            after = self._k_out(*dry_args)
+            after = self._k_out(*dry_args, namespace=ns)
             return DryRunResult(command=cmd_str, diff=_yaml_diff("", after, label=f"job/{job}"))
-        args = self._mutate_args(p, t)
-        cmd_str = shlex.join([*kubectl_base(self.context, self.namespace), *args])
-        before = self._k_out("get", ref, "-o", "yaml")
-        after = self._k_out(*args, "--dry-run=server", "-o", "yaml")
+        args = self._mutate_args(p, t, wname)
+        cmd_str = shlex.join([*kubectl_base(self.context, ns), *args])
+        before = self._k_out("get", ref, "-o", "yaml", namespace=ns)
+        after = self._k_out(*args, "--dry-run=server", "-o", "yaml", namespace=ns)
         return DryRunResult(command=cmd_str, diff=_yaml_diff(before, after, label=ref))
 
     def __call__(self, p: Proposal) -> None:
-        t = self._target(p, "")
-        ref = self._ref(t)
+        t, wname, ns = self._resolve_target(p, "")
+        ref = self._ref(t, wname)
         if p.kind == "rollout-restart":
-            self._k("rollout", "restart", ref)
+            self._k("rollout", "restart", ref, namespace=ns)
         elif p.kind == "rollback-deployment":
-            before = self._revision(ref)
-            self._k("rollout", "undo", ref)
-            self._k("rollout", "status", ref, "--timeout=300s")
-            after = self._revision(ref)
+            before = self._revision(ref, namespace=ns)
+            self._k("rollout", "undo", ref, namespace=ns)
+            self._k("rollout", "status", ref, "--timeout=300s", namespace=ns)
+            after = self._revision(ref, namespace=ns)
             if before and after:
-                self._revisions[t.name] = (before, after)
+                self._revisions[wname] = (before, after)
             return
         elif p.kind == "delete-pod":
             pod = name_ok(str(p.params.get("pod") or ""))
-            self._verify_pod_owner(pod, t)
-            self._k("delete", f"pod/{pod}")
+            self._verify_pod_owner(pod, t, wname, ns)
+            self._k("delete", f"pod/{pod}", namespace=ns)
             return
         elif p.kind in ("scale-deployment", "pause-traffic"):
             try:
-                prev = int(self._k_out("get", ref, "-o", "jsonpath={.spec.replicas}"))
+                prev = int(self._k_out("get", ref, "-o", "jsonpath={.spec.replicas}", namespace=ns))
             except (RuntimeError, ValueError):
                 prev = None
             if prev is not None and prev >= 0:
-                self._previous_replicas[t.name] = prev
+                self._previous_replicas[wname] = prev
             replicas = 0 if p.kind == "pause-traffic" else self._replicas(p, t)
-            self._k("scale", ref, f"--replicas={replicas}")
+            self._k("scale", ref, f"--replicas={replicas}", namespace=ns)
         elif p.kind == "set-resources":
-            cname, prev_limits, req_limits = self._resources_plan(p, t, ref)
-            self._previous_resources[t.name] = (cname, prev_limits)
+            cname, prev_limits, req_limits = self._resources_plan(p, t, ref, ns)
+            self._previous_resources[wname] = (cname, prev_limits)
             self._k(
                 "set",
                 "resources",
@@ -420,25 +448,35 @@ class KubeExecutor:
                 "-c",
                 cname,
                 f"--limits={self._format_limits(req_limits)}",
+                namespace=ns,
             )
         elif p.kind == "set-config":
-            cm, key, val = self._config_args(p, t)
-            cm_obj = json.loads(self._k_out("get", f"configmap/{cm}", "-o", "json"))
+            cm, key, val = self._config_args(p, t, wname)
+            cm_obj = json.loads(self._k_out("get", f"configmap/{cm}", "-o", "json", namespace=ns))
             prev_val = (cm_obj.get("data") or {}).get(key)
-            self._previous_config[(t.name, cm, key)] = prev_val
+            self._previous_config[(wname, cm, key)] = prev_val
             self._k(
-                "patch", f"configmap/{cm}", "--type=merge", "-p", json.dumps({"data": {key: val}})
+                "patch",
+                f"configmap/{cm}",
+                "--type=merge",
+                "-p",
+                json.dumps({"data": {key: val}}),
+                namespace=ns,
             )
-            self._k("rollout", "restart", ref)
+            self._k("rollout", "restart", ref, namespace=ns)
         elif p.kind == "replay-dlq":
             self._job_seq += 1
-            job, args = self._dlq_job_args(p, t, seq=self._job_seq)
-            self._k(*args)
-            self._k("wait", "--for=condition=complete", f"job/{job}", "--timeout=300s")
+            job, args = self._dlq_job_args(p, t, wname, seq=self._job_seq)
+            self._k(*args, namespace=ns)
+            self._k(
+                "wait", "--for=condition=complete", f"job/{job}", "--timeout=300s", namespace=ns
+            )
             return
         elif p.kind == "hpa-bounds":
-            hpa, spec = self._hpa_patch_spec(p, t)
-            cur = json.loads(self._k_out("get", f"horizontalpodautoscaler/{hpa}", "-o", "json"))
+            hpa, spec = self._hpa_patch_spec(p, t, wname)
+            cur = json.loads(
+                self._k_out("get", f"horizontalpodautoscaler/{hpa}", "-o", "json", namespace=ns)
+            )
             cur_spec = cur.get("spec") or {}
             self._previous_hpa[hpa] = (cur_spec.get("minReplicas"), cur_spec.get("maxReplicas"))
             self._k(
@@ -447,49 +485,50 @@ class KubeExecutor:
                 "--type=merge",
                 "-p",
                 json.dumps({"spec": spec}),
+                namespace=ns,
             )
             return
         else:
             raise NotImplementedError(f"no executor for {p.kind}")
-        self._k("rollout", "status", ref, "--timeout=300s")
+        self._k("rollout", "status", ref, "--timeout=300s", namespace=ns)
 
     def rollback(self, p: Proposal) -> None:
-        t = self._target(p, "rollback of ")
-        ref = self._ref(t)
+        t, wname, ns = self._resolve_target(p, "rollback of ")
+        ref = self._ref(t, wname)
         if p.kind == "rollout-restart":
-            raise NothingToRollBack(f"a restart of {t.name} changed no spec; nothing to undo")
+            raise NothingToRollBack(f"a restart of {wname} changed no spec; nothing to undo")
         if p.kind == "delete-pod":
             raise NothingToRollBack(
-                f"deleted pod of {t.name} is recreated by its controller; nothing to undo"
+                f"deleted pod of {wname} is recreated by its controller; nothing to undo"
             )
         if p.kind == "replay-dlq":
             raise NothingToRollBack(
-                f"DLQ replay for {t.name} moved messages; cannot be undone automatically"
+                f"DLQ replay for {wname} moved messages; cannot be undone automatically"
             )
         if p.kind == "rollback-deployment":
-            recorded = self._revisions.get(t.name)
+            recorded = self._revisions.get(wname)
             if recorded is None:
-                raise RuntimeError(f"no revision recorded for {t.name}; not guessing")
+                raise RuntimeError(f"no revision recorded for {wname}; not guessing")
             before, after = recorded
-            now = self._revision(ref)
+            now = self._revision(ref, namespace=ns)
             if now != after:
                 raise RuntimeError(
-                    f"{t.name} is at revision {now or '?'}, not {after}: it was rolled out "
+                    f"{wname} is at revision {now or '?'}, not {after}: it was rolled out "
                     "again after the agent acted, so the agent leaves it alone"
                 )
-            self._k("rollout", "undo", ref, f"--to-revision={before}")
+            self._k("rollout", "undo", ref, f"--to-revision={before}", namespace=ns)
         elif p.kind in ("scale-deployment", "pause-traffic"):
-            prev = self._previous_replicas.get(t.name)
+            prev = self._previous_replicas.get(wname)
             if prev is None:
-                raise RuntimeError(f"no previous replica count recorded for {t.name}")
-            self._k("scale", ref, f"--replicas={prev}")
+                raise RuntimeError(f"no previous replica count recorded for {wname}")
+            self._k("scale", ref, f"--replicas={prev}", namespace=ns)
         elif p.kind == "set-resources":
-            rec = self._previous_resources.get(t.name)
+            rec = self._previous_resources.get(wname)
             if rec is None:
-                raise RuntimeError(f"no previous resource limits recorded for {t.name}")
+                raise RuntimeError(f"no previous resource limits recorded for {wname}")
             cname, prev_limits = rec
             if not prev_limits:
-                raise RuntimeError(f"no previous resource limits were set for {t.name}/{cname}")
+                raise RuntimeError(f"no previous resource limits were set for {wname}/{cname}")
             self._k(
                 "set",
                 "resources",
@@ -497,22 +536,24 @@ class KubeExecutor:
                 "-c",
                 cname,
                 f"--limits={self._format_limits(prev_limits)}",
+                namespace=ns,
             )
         elif p.kind == "set-config":
-            cm, key, _ = self._config_args(p, t)
-            if (t.name, cm, key) not in self._previous_config:
+            cm, key, _ = self._config_args(p, t, wname)
+            if (wname, cm, key) not in self._previous_config:
                 raise RuntimeError(f"no previous configmap value recorded for {cm}/{key}")
-            prev_val = self._previous_config[(t.name, cm, key)]
+            prev_val = self._previous_config[(wname, cm, key)]
             self._k(
                 "patch",
                 f"configmap/{cm}",
                 "--type=merge",
                 "-p",
                 json.dumps({"data": {key: prev_val}}),
+                namespace=ns,
             )
-            self._k("rollout", "restart", ref)
+            self._k("rollout", "restart", ref, namespace=ns)
         elif p.kind == "hpa-bounds":
-            hpa = name_ok(t.hpa or t.name)
+            hpa = name_ok(t.hpa or wname)
             prev_hpa = self._previous_hpa.get(hpa)
             if prev_hpa is None:
                 raise RuntimeError(f"no previous HPA bounds recorded for {hpa}")
@@ -528,23 +569,25 @@ class KubeExecutor:
                 "--type=merge",
                 "-p",
                 json.dumps({"spec": spec}),
+                namespace=ns,
             )
             return
         else:
             raise NotImplementedError(f"no rollback for {p.kind}")
-        self._k("rollout", "status", ref, "--timeout=300s")
+        self._k("rollout", "status", ref, "--timeout=300s", namespace=ns)
 
-    def _revision(self, dep: str) -> str:
+    def _revision(self, dep: str, *, namespace: str | None = None) -> str:
         try:
-            return self._k_out("get", dep, "-o", _REVISION)
+            return self._k_out("get", dep, "-o", _REVISION, namespace=namespace)
         except RuntimeError:
             return ""
 
-    def _k(self, *args: str) -> None:
-        self._k_out(*args)
+    def _k(self, *args: str, namespace: str | None = None) -> None:
+        self._k_out(*args, namespace=namespace)
 
-    def _k_out(self, *args: str) -> str:
-        rc, out, err = self.run([*kubectl_base(self.context, self.namespace), *args])
+    def _k_out(self, *args: str, namespace: str | None = None) -> str:
+        ns = namespace or self.namespace
+        rc, out, err = self.run([*kubectl_base(self.context, ns), *args])
         if rc != 0:
             raise RuntimeError(err.strip() or f"kubectl exited {rc}")
         return out.strip()
@@ -578,31 +621,35 @@ def check_rbac(
         return []
     ctx = _default_context() if context is None else context
     gaps: list[RbacGap] = []
-    checked: set[tuple[str, str]] = set()
+    checked: set[tuple[str, str, str]] = set()
 
-    def verify(target_label: str, verb: str, resource: str) -> None:
-        if (verb, resource) in checked:
+    def verify(ns: str, target_label: str, verb: str, resource: str) -> None:
+        if (ns, verb, resource) in checked:
             return
-        checked.add((verb, resource))
-        cmd = [*kubectl_base(ctx, scope.namespace), "auth", "can-i", verb, resource]
+        checked.add((ns, verb, resource))
+        cmd = [*kubectl_base(ctx, ns), "auth", "can-i", verb, resource]
         rc, out, err = run(cmd)
         ans = out.strip().lower()
         if rc != 0 or ans != "yes":
-            gaps.append(RbacGap(target_label, verb, resource, ans or err.strip() or f"rc={rc}"))
+            gaps.append(
+                RbacGap(f"{ns}/{target_label}", verb, resource, ans or err.strip() or f"rc={rc}")
+            )
 
     for t in scope.targets:
         if narrower(scope.mode, t.mode) == "read-only":
             continue
+        ns = t.namespace or scope.namespace
         res_kind = "statefulsets" if t.kind == "StatefulSet" else "deployments"
-        verify(t.name, "patch", f"{res_kind}/{t.name}")
+        res = f"{res_kind}/{t.name}" if t.name is not None else res_kind
+        verify(ns, t.label, "patch", res)
         if t.configmap is not None and scope.enabled("set-config") and t.allows("set-config"):
-            verify(t.name, "patch", f"configmaps/{t.configmap.name}")
+            verify(ns, t.label, "patch", f"configmaps/{t.configmap.name}")
         if t.hpa is not None and scope.enabled("hpa-bounds") and t.allows("hpa-bounds"):
-            verify(t.name, "patch", f"horizontalpodautoscalers/{t.hpa}")
+            verify(ns, t.label, "patch", f"horizontalpodautoscalers/{t.hpa}")
         if t.dlq_job is not None and scope.enabled("replay-dlq") and t.allows("replay-dlq"):
-            verify(t.name, "create", "jobs")
+            verify(ns, t.label, "create", "jobs")
         if t.actions is not None and "delete-pod" in t.actions and scope.enabled("delete-pod"):
-            verify(t.name, "delete", "pods")
+            verify(ns, t.label, "delete", "pods")
     return gaps
 
 
