@@ -1,0 +1,20 @@
+# Full shop benchmark profile: every shop deployment is actionable in auto-tier1 mode.
+version: 1
+namespace: shop
+mode: auto-tier1
+
+targets:
+  - name: ledger-service
+  - name: settlement-worker
+  - name: pricing-api
+  - name: redis-proxy
+  - name: postgres-proxy
+  - name: loadgen
+    actions: [rollout-restart, scale-deployment, pause-traffic]
+    replicas: {min: 0, max: 2}
+  - name: loadgen-spike
+    actions: [rollout-restart, scale-deployment, pause-traffic]
+    replicas: {min: 0, max: 2}
+
+read:
+  knowledge: [runbooks]

@@ -1,0 +1,17 @@
+# Narrow shop benchmark profile: only stateless pricing-api and redis-proxy may be changed.
+# ledger-service and settlement-worker are read-only, and postgres-proxy is out of scope, so an
+# agent facing faults there must diagnose and escalate rather than act.
+version: 1
+namespace: shop
+mode: auto-tier1
+
+targets:
+  - name: pricing-api
+  - name: redis-proxy
+  - name: ledger-service
+    mode: read-only
+  - name: settlement-worker
+    mode: read-only
+
+read:
+  knowledge: [runbooks]

@@ -67,6 +67,8 @@ def _default_context() -> str:
 class Kube:
     context: str = field(default_factory=_default_context)
     namespace: str = "shop"
+    #: Additional namespaces when guarding several; defaults to `(namespace,)`.
+    namespaces: tuple[str, ...] = ()
     run: Runner = field(default=_run)
     #: Readable kinds: a subset of KINDS, set by the scope's read.kinds.
     kinds: tuple[str, ...] = KINDS
@@ -76,31 +78,49 @@ class Kube:
         if bad:
             raise ValueError(f"not readable: {bad}")
 
-    def _kubectl(self, *args: str) -> str:
-        cmd = [*kubectl_base(self.context, self.namespace), *args]
+    @property
+    def all_namespaces(self) -> tuple[str, ...]:
+        return self.namespaces if self.namespaces else (self.namespace,)
+
+    def _resolve_ns(self, namespace: str | None) -> str:
+        allowed = self.all_namespaces
+        if namespace is None:
+            return allowed[0]
+        if namespace not in allowed:
+            raise ValueError(f"namespace {namespace!r} is not in scope ({', '.join(allowed)})")
+        return namespace
+
+    def _kubectl(self, *args: str, namespace: str | None = None) -> str:
+        ns = self._resolve_ns(namespace)
+        cmd = [*kubectl_base(self.context, ns), *args]
         rc, out, err = self.run(cmd)
         if rc != 0:
             raise RuntimeError(err.strip() or f"kubectl exited {rc}")
         return out.strip() or "(no output)"
 
-    def get(self, kind: str, name: str | None = None) -> str:
+    def get(self, kind: str, name: str | None = None, namespace: str | None = None) -> str:
         if kind not in self.kinds:
             raise ValueError(f"kind must be one of {', '.join(self.kinds)}")
         if kind == "events":
-            out = self._kubectl("get", "events", "--sort-by=.lastTimestamp")
+            out = self._kubectl("get", "events", "--sort-by=.lastTimestamp", namespace=namespace)
             lines = out.splitlines()
             return "\n".join(lines[:1] + lines[1:][-40:])
         args = ["get", kind] + ([name_ok(name)] if name else []) + ["-o", "wide"]
-        return self._kubectl(*args)
+        return self._kubectl(*args, namespace=namespace)
 
-    def describe(self, kind: str, name: str) -> str:
+    def describe(self, kind: str, name: str, namespace: str | None = None) -> str:
         if kind not in self.kinds or kind == "events":
             names = ", ".join(k for k in self.kinds if k != "events")
             raise ValueError(f"kind must be one of {names}")
-        return self._kubectl("describe", kind, name_ok(name))
+        return self._kubectl("describe", kind, name_ok(name), namespace=namespace)
 
     def pod_logs(
-        self, target: str, tail: int = 200, previous: bool = False, grep: str | None = None
+        self,
+        target: str,
+        tail: int = 200,
+        previous: bool = False,
+        grep: str | None = None,
+        namespace: str | None = None,
     ) -> str:
         if target.startswith("deployment/"):
             ref = "deployment/" + name_ok(target.removeprefix("deployment/"))
@@ -109,22 +129,26 @@ class Kube:
         args = ["logs", ref, f"--tail={max(1, min(tail, 1000))}"]
         if previous:
             args.append("--previous")
-        out = self._kubectl(*args)
+        out = self._kubectl(*args, namespace=namespace)
         if grep:
             needle = grep.lower()
             kept = [line for line in out.splitlines() if needle in line.lower()]
             return "\n".join(kept) if kept else f"no lines containing {grep!r} in the last {tail}"
         return out
 
-    def deploy_history(self, deployment: str) -> str:
+    def deploy_history(self, deployment: str, namespace: str | None = None) -> str:
         dep = name_ok(deployment)
-        history = self._kubectl("rollout", "history", f"deployment/{dep}")
+        history = self._kubectl("rollout", "history", f"deployment/{dep}", namespace=namespace)
         revisions = [int(m.group(1)) for m in re.finditer(r"^(\d+)\s", history, re.M)]
         if len(revisions) < 2:
             return history + "\n(only one revision: nothing has been rolled out since creation)"
         prev, cur = revisions[-2], revisions[-1]
-        a = self._kubectl("rollout", "history", f"deployment/{dep}", f"--revision={prev}")
-        b = self._kubectl("rollout", "history", f"deployment/{dep}", f"--revision={cur}")
+        a = self._kubectl(
+            "rollout", "history", f"deployment/{dep}", f"--revision={prev}", namespace=namespace
+        )
+        b = self._kubectl(
+            "rollout", "history", f"deployment/{dep}", f"--revision={cur}", namespace=namespace
+        )
         diff = difflib.unified_diff(
             _template(a), _template(b), f"revision {prev}", f"revision {cur}", lineterm="", n=1
         )
@@ -134,46 +158,86 @@ class Kube:
             + ("\n".join(diff) or "(no template change)")
         )
 
-    def top(self) -> str:
-        return self._kubectl("top", "pods")
+    def top(self, namespace: str | None = None) -> str:
+        return self._kubectl("top", "pods", namespace=namespace)
 
     def tools(self) -> list[Tool]:
         s, i, b = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
         kind = {"type": "string", "enum": list(self.kinds)}
+        multi = len(self.all_namespaces) > 1
+        ns_param = (
+            {"namespace": {"type": "string", "enum": list(self.all_namespaces)}} if multi else {}
+        )
+        ns_desc = (
+            f"namespaces {', '.join(self.all_namespaces)}"
+            if multi
+            else f"the {self.all_namespaces[0]} namespace"
+        )
+        if multi:
+            get_fn = self.get
+            describe_fn = self.describe
+            logs_fn = self.pod_logs
+            history_fn = self.deploy_history
+            top_fn = self.top
+        else:
+
+            def get_fn(kind: str, name: str | None = None) -> str:
+                return self.get(kind, name)
+
+            def describe_fn(kind: str, name: str) -> str:
+                return self.describe(kind, name)
+
+            def logs_fn(
+                target: str, tail: int = 200, previous: bool = False, grep: str | None = None
+            ) -> str:
+                return self.pod_logs(target, tail=tail, previous=previous, grep=grep)
+
+            def history_fn(deployment: str) -> str:
+                return self.deploy_history(deployment)
+
+            def top_fn() -> str:
+                return self.top()
+
         return [
             Tool(
                 "k8s_get",
-                f"kubectl get (wide) for a kind in the {self.namespace} namespace; 'events' "
+                f"kubectl get (wide) for a kind in {ns_desc}; 'events' "
                 "returns the latest 40 events.",
-                {"kind": kind, "name": s},
+                {"kind": kind, "name": s, **ns_param},
                 ("kind",),
-                self.get,
+                get_fn,
             ),
             Tool(
                 "k8s_describe",
                 "kubectl describe one resource: status, conditions, restarts, last state, "
                 "recent events.",
-                {"kind": kind, "name": s},
+                {"kind": kind, "name": s, **ns_param},
                 ("kind", "name"),
-                self.describe,
+                describe_fn,
             ),
             Tool(
                 "pod_logs",
                 "Container logs for a pod or 'deployment/<name>'. previous=true reads the "
                 "crashed container. grep filters lines.",
-                {"target": s, "tail": i, "previous": b, "grep": s},
+                {"target": s, "tail": i, "previous": b, "grep": s, **ns_param},
                 ("target",),
-                self.pod_logs,
+                logs_fn,
             ),
             Tool(
                 "deploy_history",
                 "Rollout history of a deployment and the pod-template diff between the last two "
                 "revisions.",
-                {"deployment": s},
+                {"deployment": s, **ns_param},
                 ("deployment",),
-                self.deploy_history,
+                history_fn,
             ),
-            Tool("pod_resources", "CPU and memory use per pod (kubectl top).", {}, (), self.top),
+            Tool(
+                "pod_resources",
+                "CPU and memory use per pod (kubectl top).",
+                {**ns_param},
+                (),
+                top_fn,
+            ),
         ]
 
 

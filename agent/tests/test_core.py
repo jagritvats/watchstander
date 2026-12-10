@@ -65,7 +65,9 @@ EXECUTABLE = (None, frozenset({"rollout-restart", "scale-deployment"}))
 def test_policy_table(kind, target, mode, executable):
     v = decide(kind, target, mode, executable)
     tier = CATALOG[kind]
-    if (
+    if tier == 0:
+        assert v.decision == ("allow" if mode in MODES else "deny")
+    elif (
         tier >= 3
         or target not in TARGETS
         or mode not in MODES
@@ -160,6 +162,7 @@ def test_executor_maps_actions_to_kubectl_and_waits_for_rollout():
     scale.params = {"replicas": 2}
     ex(scale)
     assert calls == [
+        ["get", "replicasets", "-o", "json"],
         ["get", "deployment/settlement-worker", "-o", _REVISION],
         ["rollout", "undo", "deployment/settlement-worker"],
         ["rollout", "status", "deployment/settlement-worker", "--timeout=300s"],

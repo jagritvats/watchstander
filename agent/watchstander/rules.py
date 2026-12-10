@@ -35,6 +35,8 @@ Where rules come from, in order:
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
+import os
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -43,8 +45,8 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from .policy import Mode, Verdict, decide
-from .scope import DEFAULT_SCOPE, WEEKDAYS, FreezeWindow, RuleSpec, Scope
+from .policy import SPEC_MUTATING, Mode, Verdict, decide
+from .scope import DEFAULT_SCOPE, WEEKDAYS, FreezeWindow, RuleSpec, Scope, Target
 
 _RANK = {"allow": 0, "needs-approval": 1, "deny": 2}
 
@@ -59,37 +61,65 @@ class PastAction:
     target: str | None
     at: float
     executed: bool
+    namespace: str = ""
+
+
+def _target_key(target: str | None, namespace: str | None) -> str:
+    if not target:
+        return ""
+    return f"{namespace}/{target}" if namespace else target
 
 
 class ActionHistory:
     """Thread-safe record of actions, and which incident is acting on which target right now.
 
-    One per service: cooldowns and the one-at-a-time lock see every incident."""
+    One per service: cooldowns and the one-at-a-time lock see every incident. When backed by a
+    `StateStore`, past actions are restored on startup so cooldowns survive restarts."""
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time, store: Any = None) -> None:
         self.clock = clock
+        self._store = store
         self._lock = threading.Lock()
         self._done: list[PastAction] = []
+        if store is not None:
+            allowed = {"incident", "kind", "target", "at", "executed", "namespace"}
+            for row in store.load_history():
+                clean = {k: v for k, v in row.items() if k in allowed}
+                self._done.append(PastAction(**clean))
         self._busy: dict[str, str] = {}
 
     def snapshot(self) -> tuple[tuple[PastAction, ...], dict[str, str]]:
         with self._lock:
             return tuple(self._done), dict(self._busy)
 
-    def claim(self, target: str, incident: str) -> bool:
+    def claim(self, target: str, incident: str, *, namespace: str = "") -> bool:
         """Take the target for this incident; False if another incident holds it."""
+        key = _target_key(target, namespace)
         with self._lock:
-            holder = self._busy.get(target)
+            holder = self._busy.get(key)
             if holder is not None and holder != incident:
                 return False
-            self._busy[target] = incident
+            self._busy[key] = incident
             return True
 
-    def finish(self, incident: str, kind: str, target: str, *, executed: bool) -> None:
+    def release(self, target: str, incident: str, *, namespace: str = "") -> None:
+        """Release a claimed target without recording a PastAction (e.g. post-claim deny)."""
+        key = _target_key(target, namespace)
         with self._lock:
-            self._done.append(PastAction(incident, kind, target, self.clock(), executed))
-            if self._busy.get(target) == incident:
-                del self._busy[target]
+            if self._busy.get(key) == incident:
+                del self._busy[key]
+
+    def finish(
+        self, incident: str, kind: str, target: str, *, executed: bool, namespace: str = ""
+    ) -> None:
+        key = _target_key(target, namespace)
+        rec = PastAction(incident, kind, target, self.clock(), executed, namespace)
+        with self._lock:
+            self._done.append(rec)
+            if self._busy.get(key) == incident:
+                del self._busy[key]
+        if self._store is not None:
+            self._store.record_action(rec)
 
 
 # ---- the request a rule sees ---------------------------------------------------------------
@@ -107,6 +137,9 @@ class Request:
     history: tuple[PastAction, ...]
     busy: Mapping[str, str]
     now: datetime  # timezone-aware, UTC
+    namespace: str = ""
+    labels: Mapping[str, str] | None = None
+    resolved_target: Target | None = None
 
     def actions_this_incident(self) -> list[PastAction]:
         return [a for a in self.history if a.incident == self.incident]
@@ -155,7 +188,12 @@ def cooldown(seconds: float) -> Rule:
             return None
         now = req.now.timestamp()
         recent = [
-            a for a in req.history if a.target == req.target and a.executed and now - a.at < seconds
+            a
+            for a in req.history
+            if a.target == req.target
+            and (not req.namespace or not a.namespace or a.namespace == req.namespace)
+            and a.executed
+            and now - a.at < seconds
         ]
         if recent:
             ago = now - max(a.at for a in recent)
@@ -170,35 +208,95 @@ def cooldown(seconds: float) -> Rule:
 
 @rule("one-action-per-target")
 def one_action_per_target(req: Request) -> Opinion:
-    holder = req.busy.get(req.target or "")
+    key = _target_key(req.target, req.namespace)
+    holder = req.busy.get(key) or (req.busy.get(req.target or "") if not req.namespace else None)
     if holder is not None and holder != req.incident:
         return "deny", f"{req.target} is being changed by {holder}; one action at a time"
     return None
 
 
+def _req_target(req: Request) -> Target | None:
+    if req.resolved_target is not None:
+        return req.resolved_target
+    return req.scope.target(req.target, namespace=req.namespace or None, labels=req.labels)
+
+
 @rule("replica-bounds")
 def replica_bounds(req: Request) -> Opinion:
-    if req.kind != "scale-deployment" or "replicas" not in req.params:
+    if req.kind == "scale-deployment" and "replicas" in req.params:
+        t = _req_target(req)
+        n = req.params["replicas"]
+        if t is None or not isinstance(n, int) or isinstance(n, bool):
+            return "deny", f"replicas must be a whole number, not {n!r}"
+        if not t.replicas.min <= n <= t.replicas.max:
+            return "deny", (
+                f"{n} replicas is outside {t.label}'s bounds {t.replicas.min}..{t.replicas.max}"
+            )
+    if req.kind == "hpa-bounds":
+        t = _req_target(req)
+        if t is None:
+            return "deny", f"target {req.target!r} is not in scope for hpa-bounds"
+        lo = req.params.get("min_replicas")
+        hi = req.params.get("max_replicas")
+        if lo is None and hi is None:
+            return "deny", "hpa-bounds requires min_replicas or max_replicas"
+        for label, val in (("min_replicas", lo), ("max_replicas", hi)):
+            if val is None:
+                continue
+            if not isinstance(val, int) or isinstance(val, bool):
+                return "deny", f"{label} must be a whole number, not {val!r}"
+            if not t.replicas.min <= val <= t.replicas.max:
+                return "deny", (
+                    f"{label}={val} is outside {t.label}'s bounds "
+                    f"{t.replicas.min}..{t.replicas.max}"
+                )
+        if lo is not None and hi is not None and lo > hi:
+            return "deny", f"min_replicas ({lo}) cannot exceed max_replicas ({hi})"
+    return None
+
+
+@rule("config-key-allowed")
+def config_key_allowed(req: Request) -> Opinion:
+    if req.kind != "set-config":
         return None
-    t = req.scope.target(req.target)
-    n = req.params["replicas"]
-    if t is None or not isinstance(n, int) or isinstance(n, bool):
-        return "deny", f"replicas must be a whole number, not {n!r}"
-    if not t.replicas.min <= n <= t.replicas.max:
+    t = _req_target(req)
+    if t is None or t.configmap is None:
+        return "deny", f"{req.target} has no allowlisted configmap in this scope"
+    key = req.params.get("key")
+    if not isinstance(key, str) or key not in t.configmap.allowed_keys:
         return "deny", (
-            f"{n} replicas is outside {t.name}'s bounds {t.replicas.min}..{t.replicas.max}"
+            f"key {key!r} is not in {t.label}'s allowed configmap keys "
+            f"({', '.join(t.configmap.allowed_keys)})"
         )
+    if not isinstance(req.params.get("value"), str):
+        return "deny", "set-config requires a string value"
+    return None
+
+
+@rule("action-params-valid")
+def action_params_valid(req: Request) -> Opinion:
+    if req.kind == "set-resources" and not req.params.get("memory") and not req.params.get("cpu"):
+        return "deny", "set-resources requires memory and/or cpu limit"
+    if req.kind == "replay-dlq":
+        t = _req_target(req)
+        if t is None or t.dlq_job is None:
+            return "deny", f"{req.target} has no dlq_job configured in this scope"
+    if req.kind == "delete-pod":
+        pod = req.params.get("pod")
+        if not isinstance(pod, str) or not pod.strip():
+            return "deny", "delete-pod requires a pod name"
     return None
 
 
 def in_window(w: FreezeWindow, now: datetime) -> bool:
     local = now.astimezone(ZoneInfo(w.timezone))
-    if WEEKDAYS[local.weekday()] not in w.days:
-        return False
     hhmm = local.strftime("%H:%M")
+    today = WEEKDAYS[local.weekday()]
     if w.start <= w.end:
-        return w.start <= hhmm < w.end
-    return hhmm >= w.start or hhmm < w.end  # crosses midnight
+        return today in w.days and w.start <= hhmm < w.end
+    # Crosses midnight (e.g. fri 22:00 -> sat 06:00): post-midnight belongs to yesterday's day.
+    yesterday = WEEKDAYS[(local.weekday() - 1) % 7]
+    return (today in w.days and hhmm >= w.start) or (yesterday in w.days and hhmm < w.end)
 
 
 def freeze(w: FreezeWindow) -> Rule:
@@ -227,20 +325,73 @@ def declarative(spec: RuleSpec) -> Rule:
     return check
 
 
-def load_plugin(ref: str, scope: Scope) -> list[Rule]:
-    mod_name, _, attr = ref.partition(":")
-    obj: Any = importlib.import_module(mod_name)
-    for part in attr.split("."):
-        obj = getattr(obj, part)
+def gitops_safe_only(enabled: bool) -> Rule:
+    @rule("gitops-safe-only")
+    def check(req: Request) -> Opinion:
+        if enabled and req.kind in SPEC_MUTATING:
+            return (
+                "deny",
+                f"{req.kind} mutates cluster specs and conflicts with GitOps self-heal; "
+                "use a GitOps-safe action or escalate",
+            )
+        return None
+
+    return check
+
+
+def _plugin_allowed(mod_name: str) -> bool:
+    raw = os.environ.get("WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES", "").strip()
+    if not raw:
+        return True
+    prefixes = [p.strip().rstrip(".") for p in raw.split(",") if p.strip()]
+    if not prefixes:
+        return True
+    return any(mod_name == p or mod_name.startswith(f"{p}.") for p in prefixes)
+
+
+def _coerce_plugin_obj(obj: Any, scope: Scope, source: str) -> list[Rule]:
     if getattr(obj, "is_watchstander_rule", False):
         return [obj]
     if not callable(obj):
-        raise TypeError(f"plugin {ref} is neither a @rule nor a factory")
+        raise TypeError(f"plugin {source} is neither a @rule nor a factory")
     made = obj(scope)
     rules = [made] if getattr(made, "is_watchstander_rule", False) else list(made)
     for r in rules:
         if not getattr(r, "is_watchstander_rule", False):
-            raise TypeError(f"plugin {ref} returned {r!r}, which is not a @rule")
+            raise TypeError(f"plugin {source} returned {r!r}, which is not a @rule")
+    return rules
+
+
+def load_plugin(ref: str, scope: Scope) -> list[Rule]:
+    mod_name, _, attr = ref.partition(":")
+    if not _plugin_allowed(mod_name):
+        raise PermissionError(
+            f"plugin module {mod_name!r} is not in WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES"
+        )
+    parts = attr.split(".")
+    if any(not p or p.startswith("_") for p in parts):
+        raise PermissionError(f"plugin attribute {attr!r} may not traverse private attributes")
+    obj: Any = importlib.import_module(mod_name)
+    for part in parts:
+        obj = getattr(obj, part)
+    return _coerce_plugin_obj(obj, scope, ref)
+
+
+ENTRY_POINT_GROUP = "watchstander.rules"
+
+
+def load_entry_point_rules(scope: Scope, *, group: str = ENTRY_POINT_GROUP) -> list[Rule]:
+    """Load rules shipped by installed packages under the `watchstander.rules` entry-point group."""
+    rules: list[Rule] = []
+    eps = importlib.metadata.entry_points(group=group)
+    for ep in sorted(eps, key=lambda e: e.name):
+        ep_mod = getattr(ep, "module", "") or str(getattr(ep, "value", "")).partition(":")[0]
+        if ep_mod and not _plugin_allowed(ep_mod):
+            raise PermissionError(
+                f"entry-point {group}:{ep.name} ({ep_mod!r}) is not in "
+                "WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES"
+            )
+        rules += _coerce_plugin_obj(ep.load(), scope, f"entry-point {group}:{ep.name}")
     return rules
 
 
@@ -251,6 +402,9 @@ def builtin_rules(scope: Scope) -> list[Rule]:
         cooldown(p.limits.cooldown_seconds),
         one_action_per_target,
         replica_bounds,
+        config_key_allowed,
+        action_params_valid,
+        gitops_safe_only(scope.gitops_safe_only),
         *(freeze(w) for w in p.freeze),
         *(declarative(s) for s in p.rules),
     ]
@@ -288,10 +442,26 @@ class Policy:
         params: Mapping[str, Any] | None = None,
         incident: str = "",
         history: ActionHistory | None = None,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> Verdict:
-        core = decide(kind, target, mode, executable, self.scope)
-        if core.decision == "deny":
+        core = decide(
+            kind,
+            target,
+            mode,
+            executable,
+            self.scope,
+            namespace=namespace,
+            labels=labels,
+        )
+        if core.decision == "deny" or core.tier == 0:
             return core
+        resolved = self.scope.target(target, namespace=namespace, labels=labels)
+        eff_ns = (
+            namespace
+            or (resolved.namespace if resolved is not None and resolved.namespace else None)
+            or (self.scope.default_namespace if len(self.scope.all_namespaces) > 1 else "")
+        )
         done, busy = history.snapshot() if history is not None else ((), {})
         req = Request(
             kind=kind,
@@ -304,6 +474,9 @@ class Policy:
             history=done,
             busy=busy,
             now=datetime.fromtimestamp(self.clock(), UTC),
+            namespace=eff_ns,
+            labels=labels,
+            resolved_target=resolved,
         )
         verdict = core
         for r in self.rules:
@@ -367,6 +540,8 @@ class PolicyBuilder:
         if self._builtin:
             rules += builtin_rules(self.scope)
         if self._plugins:
+            if self.scope.policy.load_entry_points:
+                rules += load_entry_point_rules(self.scope)
             for ref in self.scope.policy.plugins:
                 rules += load_plugin(ref, self.scope)
         rules += self._rules
@@ -376,7 +551,15 @@ class PolicyBuilder:
 def explain(policy: Policy, kind: str, target: str | None, mode: Mode, **kw: Any) -> dict[str, Any]:
     """The verdict and every rule's opinion, for `watchstander config explain`."""
     v = policy.decide(kind, target, mode, **kw)
-    core = decide(kind, target, mode, kw.get("executable"), policy.scope)
+    core = decide(
+        kind,
+        target,
+        mode,
+        kw.get("executable"),
+        policy.scope,
+        namespace=kw.get("namespace"),
+        labels=kw.get("labels"),
+    )
     return {
         "decision": v.decision,
         "tier": v.tier,

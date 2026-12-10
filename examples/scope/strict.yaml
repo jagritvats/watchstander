@@ -42,5 +42,6 @@ policy:
   plugins:
     - watchstander.contrib.rules:business_hours_only_for_wide_actions
 
+dry_run_first: true
 read:
   kafka: false

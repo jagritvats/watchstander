@@ -21,18 +21,29 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .policy import CATALOG, MODES, TARGETS, Mode
 from .tools.kube import KINDS
 
 REPLICA_CEILING = 50
+RESOURCE_RATIO_CEILING = 4.0
 _NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+WorkloadKind = Literal["Deployment", "StatefulSet"]
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WEEKDAYS: tuple[Weekday, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 Restriction = Literal["deny", "needs-approval"]
@@ -91,20 +102,104 @@ class Replicas(_Strict):
         return self
 
 
-class Target(_Strict):
-    """A Deployment the agent may change, and how."""
+class ResourceBounds(_Strict):
+    """Ratio bounds for set-resources relative to the container's current limit."""
+
+    min_ratio: float = Field(0.5, gt=0.0, le=1.0)
+    max_ratio: float = Field(2.0, gt=1.0, le=RESOURCE_RATIO_CEILING)
+
+
+class ConfigTarget(_Strict):
+    """One ConfigMap and the exact keys set-config may touch (never Secrets)."""
 
     name: str
+    allowed_keys: tuple[str, ...] = ()
+
+    @field_validator("name")
+    @classmethod
+    def _valid_cm(cls, v: str) -> str:
+        return _k8s_name(v)
+
+    @field_validator("allowed_keys")
+    @classmethod
+    def _non_empty_keys(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        if not v:
+            raise ValueError("configmap.allowed_keys must name at least one key")
+        return v
+
+
+class DlqJob(_Strict):
+    """One-shot Kubernetes Job spec for replay-dlq (no kubectl exec)."""
+
+    image: str
+    command: tuple[str, ...] = ()
+
+
+class LabelSelector(_Strict):
+    """Select workloads by Kubernetes labels (weaker RBAC lock than resourceNames)."""
+
+    match_labels: dict[str, str] = Field(
+        validation_alias=AliasChoices("match_labels", "matchLabels")
+    )
+
+    @field_validator("match_labels")
+    @classmethod
+    def _non_empty_labels(cls, v: dict[str, str]) -> dict[str, str]:
+        if not v:
+            raise ValueError("selector.match_labels must contain at least one label")
+        return v
+
+    def matches(self, labels: Mapping[str, str] | None) -> bool:
+        if not labels:
+            return False
+        return all(labels.get(k) == val for k, val in self.match_labels.items())
+
+
+class Target(_Strict):
+    """A workload (Deployment or StatefulSet) the agent may change, by name or label selector."""
+
+    name: str | None = None
+    selector: LabelSelector | None = None
+    namespace: str | None = None
+    kind: WorkloadKind = "Deployment"
     #: Kinds allowed on this target. None: every enabled kind.
     actions: tuple[str, ...] | None = None
     #: A stricter mode for this target only (read-only < approve-all < auto-tier1).
     mode: Mode | None = None
     replicas: Replicas = Replicas()
+    resources: ResourceBounds = ResourceBounds()
+    configmap: ConfigTarget | None = None
+    hpa: str | None = None
+    dlq_job: DlqJob | None = None
 
     @field_validator("name")
     @classmethod
-    def _valid_name(cls, v: str) -> str:
-        return _k8s_name(v)
+    def _valid_name(cls, v: str | None) -> str | None:
+        return _k8s_name(v) if v is not None else None
+
+    @field_validator("namespace")
+    @classmethod
+    def _valid_target_ns(cls, v: str | None) -> str | None:
+        return _k8s_name(v) if v is not None else None
+
+    @field_validator("hpa")
+    @classmethod
+    def _valid_hpa(cls, v: str | None) -> str | None:
+        return _k8s_name(v) if v is not None else None
+
+    @model_validator(mode="after")
+    def _name_or_selector(self) -> Target:
+        if (self.name is None) == (self.selector is None):
+            raise ValueError("each target must set exactly one of 'name' or 'selector'")
+        return self
+
+    @property
+    def label(self) -> str:
+        if self.name is not None:
+            return self.name
+        assert self.selector is not None
+        pairs = ",".join(f"{k}={v}" for k, v in sorted(self.selector.match_labels.items()))
+        return f"selector({pairs})"
 
     @field_validator("actions")
     @classmethod
@@ -162,6 +257,12 @@ class FreezeWindow(_Strict):
             raise ValueError(f"unknown timezone {v!r}") from e
         return v
 
+    @model_validator(mode="after")
+    def _non_empty_window(self) -> FreezeWindow:
+        if self.start == self.end:
+            raise ValueError(f"freeze start and end cannot be equal ({self.start!r})")
+        return self
+
 
 class RuleSpec(_Strict):
     """A declarative rule: when every given condition matches, restrict the action."""
@@ -188,6 +289,9 @@ class PolicySettings(_Strict):
     #: Python rules, "package.module:attr" (a @rule function or a factory(scope) -> rules).
     #: They run inside the agent: list only code you trust.
     plugins: tuple[str, ...] = ()
+    #: Auto-discover installed packages exposing the `watchstander.rules` entry-point group.
+    #: Off by default (explicit opt-in so ambient packages cannot inject rules unexpectedly).
+    load_entry_points: bool = False
 
     @field_validator("plugins")
     @classmethod
@@ -204,6 +308,8 @@ class ReadSettings(_Strict):
     #: Kafka admin tools (kubectl exec into the broker). None: the WATCHSTANDER_KAFKA_TOOLS env.
     kafka: bool | None = None
     knowledge: tuple[str, ...] = ("runbooks",)
+    #: Reject PromQL / LogQL queries that explicitly filter a namespace outside all_namespaces.
+    enforce_namespace_queries: bool = False
 
     @field_validator("kinds")
     @classmethod
@@ -235,6 +341,15 @@ class Budget(_Strict):
     max_usd: str = "1.00"
     max_tool_calls: int = Field(60, ge=1)
     max_wall_seconds: float = Field(900, gt=0)
+
+
+class NotificationSettings(_Strict):
+    webhook_url_env: str | None = None
+    slack_webhook_env: str | None = None
+    public_url: str = ""
+
+
+RbacMismatchPolicy = Literal["refuse", "read-only"]
 
 
 class SignalSpec(_Strict):
@@ -298,6 +413,8 @@ class RecoverySettings(_Strict):
 class Scope(_Strict):
     version: Literal[1] = 1
     namespace: str = "shop"
+    #: Optional list of namespaces when guarding more than one; defaults to `(namespace,)`.
+    namespaces: tuple[str, ...] | None = None
     mode: Mode = "approve-all"
     kinds: dict[str, KindSettings] = {}
     targets: tuple[Target, ...] = tuple(Target(name=t) for t in sorted(TARGETS))
@@ -305,12 +422,26 @@ class Scope(_Strict):
     read: ReadSettings = ReadSettings()
     system: SystemSettings = SystemSettings()
     budget: Budget = Budget()
+    dry_run_first: bool = False
+    #: Refuse spec-mutating actions that fight GitOps self-heal (ArgoCD/Flux).
+    gitops_safe_only: bool = False
+    rbac_check_on_startup: bool = False
+    on_rbac_mismatch: RbacMismatchPolicy = "refuse"
+    state_db: str | None = None
+    draft_inbox_dir: str | None = None
+    notifications: NotificationSettings = NotificationSettings()
+    #: Require bearer token on GET /, /incidents*, /approvals* (healthz stays open).
+    require_auth_for_reads: bool = False
+    #: Trusted reverse-proxy header (e.g. X-Forwarded-Email) for approver identity.
+    approvals_identity_header: str | None = None
     #: The floor: how long to wait for recovery when nothing shows progress.
     recovery_timeout_seconds: float = Field(120, gt=0)
     recovery: RecoverySettings = RecoverySettings()
     approval_timeout_seconds: float = Field(600, gt=0)
     #: Incidents investigated at once; more are refused (each has its own model budget).
     max_open_incidents: int = Field(5, ge=1)
+    #: Terminal incidents kept in memory before oldest are evicted (SQLite keeps all).
+    max_retained_incidents: int = Field(200, ge=1)
     #: Alerts are one incident when these labels agree (alertname always counts).
     dedup_labels: tuple[str, ...] = ("service", "namespace")
 
@@ -328,6 +459,42 @@ class Scope(_Strict):
     def _valid_namespace(cls, v: str) -> str:
         return _k8s_name(v)
 
+    @field_validator("namespaces")
+    @classmethod
+    def _valid_namespaces(cls, v: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if v is None:
+            return None
+        if not v:
+            raise ValueError("namespaces must not be empty")
+        for ns in v:
+            _k8s_name(ns)
+        return v
+
+    @property
+    def all_namespaces(self) -> tuple[str, ...]:
+        return self.namespaces if self.namespaces is not None else (self.namespace,)
+
+    @property
+    def default_namespace(self) -> str:
+        return self.all_namespaces[0]
+
+    @model_validator(mode="after")
+    def _targets_in_namespaces(self) -> Scope:
+        allowed = set(self.all_namespaces)
+        seen: set[tuple[str, str]] = set()
+        for t in self.targets:
+            eff_ns = t.namespace or self.default_namespace
+            if eff_ns not in allowed:
+                raise ValueError(
+                    f"target {t.label} namespace {eff_ns!r} is not in {sorted(allowed)}"
+                )
+            if t.name is not None:
+                key = (eff_ns, t.name)
+                if key in seen:
+                    raise ValueError(f"targets listed twice: {t.name} (in {eff_ns})")
+                seen.add(key)
+        return self
+
     @field_validator("kinds")
     @classmethod
     def _kinds(cls, v: dict[str, KindSettings]) -> dict[str, KindSettings]:
@@ -335,6 +502,8 @@ class Scope(_Strict):
             base = CATALOG.get(kind)
             if base is None:
                 raise ValueError(f"unknown action kind {kind!r}; known: {', '.join(CATALOG)}")
+            if base == 0:
+                raise ValueError(f"{kind}: tier-0 actions are always allowed and cannot be changed")
             if base >= 3 and s.enabled:
                 raise ValueError(f"{kind}: tier-3 kinds cannot be enabled")
             if s.tier is not None and s.tier < base:
@@ -344,8 +513,8 @@ class Scope(_Strict):
     @field_validator("targets")
     @classmethod
     def _unique(cls, v: tuple[Target, ...]) -> tuple[Target, ...]:
-        names = [t.name for t in v]
-        dup = sorted({n for n in names if names.count(n) > 1})
+        keys = [(t.namespace, t.name) for t in v if t.name is not None]
+        dup = sorted({n for _, n in keys if keys.count((_, n)) > 1})
         if dup:
             raise ValueError(f"targets listed twice: {', '.join(dup)}")
         return v
@@ -361,21 +530,62 @@ class Scope(_Strict):
         s = self.kinds.get(kind)
         return s is None or s.enabled is not False
 
-    def target(self, name: str | None) -> Target | None:
+    def target(
+        self,
+        name: str | None,
+        *,
+        namespace: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        kind: WorkloadKind | None = None,
+    ) -> Target | None:
         if name is None:
             return None
-        return next((t for t in self.targets if t.name == name), None)
+        named = [
+            t
+            for t in self.targets
+            if t.name == name
+            and (kind is None or t.kind == kind)
+            and (namespace is None or (t.namespace or self.default_namespace) == namespace)
+        ]
+        if len(named) == 1:
+            return named[0]
+        if len(named) > 1:
+            # Ambiguous across namespaces when caller omitted namespace: fail closed.
+            return None
+        if labels:
+            matched = [
+                t
+                for t in self.targets
+                if t.selector is not None
+                and (kind is None or t.kind == kind)
+                and (namespace is None or (t.namespace or self.default_namespace) == namespace)
+                and t.selector.matches(labels)
+            ]
+            if len(matched) == 1:
+                return matched[0]
+            if len(matched) > 1:
+                # Overlapping selectors: pick the strictest mode (fail safe, never widen).
+                rank = {m: i for i, m in enumerate(MODES)}
+                return min(
+                    matched,
+                    key=lambda t: rank[narrower(self.mode, t.mode)],
+                )
+        return None
+
+    @property
+    def has_selectors(self) -> bool:
+        return any(t.selector is not None for t in self.targets)
 
     @property
     def target_names(self) -> tuple[str, ...]:
-        return tuple(t.name for t in self.targets)
+        return tuple(t.label for t in self.targets)
 
     def proposable(self, executable: frozenset[str] | None = None) -> tuple[str, ...]:
         """Kinds worth offering the model: enabled, below tier 3, allowed on some target, and
         runnable by the executor when it says what it can run."""
         out = []
         for kind, base in CATALOG.items():
-            if max(base, self.tier_of(kind)) >= 3 or not self.enabled(kind):
+            if base == 0 or max(base, self.tier_of(kind)) >= 3 or not self.enabled(kind):
                 continue
             if executable is not None and kind not in executable:
                 continue

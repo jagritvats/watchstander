@@ -12,6 +12,7 @@ harness adds is structure the model cannot skip:
 
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -52,9 +53,14 @@ def system_prompt(scope: Scope = DEFAULT_SCOPE) -> str:
     """The system prompt for a scope. The default scope gives the original prompt byte for byte,
     so recorded runs still replay."""
     sys = scope.system
-    return _TEMPLATE.format(
-        summary=sys.summary, namespace=scope.namespace, description=sys.description
-    ).format(components=", ".join(sys.diagnosable))
+    ns = (
+        ", ".join(scope.all_namespaces)
+        if len(scope.all_namespaces) > 1
+        else scope.all_namespaces[0]
+    )
+    return _TEMPLATE.format(summary=sys.summary, namespace=ns, description=sys.description).format(
+        components=", ".join(sys.diagnosable)
+    )
 
 
 SYSTEM = system_prompt().replace(", ".join(DEFAULT_SCOPE.system.diagnosable), "{components}")
@@ -106,6 +112,9 @@ class Proposal:
     decision: str
     policy_reason: str
     params: dict[str, Any] = field(default_factory=dict)
+    command: str | None = None
+    dry_run_diff: str | None = None
+    escalated: bool = False
     executed: bool = False
     approved_by_human: bool = False
     approved_by: str | None = None
@@ -224,8 +233,10 @@ class Investigator:
             return _PROPOSE_DOC
         kinds = self.scope.proposable(self.executable)
         doc = (
-            f"Propose a remediation. kinds: {', '.join(kinds) or 'none in this scope'}. "
-            f"target is one of: {', '.join(self.scope.target_names)}. "
+            f"Propose a remediation. kinds: {', '.join((*kinds, 'escalate'))}. "
+            f"target is one of: {', '.join(self.scope.target_names)} "
+            "(or any component for escalate). "
+            "Use escalate when the fix is outside your scope, naming the recommended human step. "
             "The policy decides whether it runs."
         )
         if "scale-deployment" in kinds:
@@ -234,8 +245,52 @@ class Investigator:
 
     def _propose_params(self, s: dict, ids: dict) -> dict:
         params = {"kind": s, "target": s, "reason": s, "evidence_ids": ids}
-        if not self._legacy_spec() and "scale-deployment" in self.scope.proposable(self.executable):
-            params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
+        if not self._legacy_spec():
+            kinds = set(self.scope.proposable(self.executable))
+            if "rollback-deployment" in kinds:
+                params["to_revision"] = {
+                    "type": "integer",
+                    "description": "rollback-deployment only: specific target revision (optional)",
+                }
+            if "scale-deployment" in kinds:
+                params["replicas"] = {"type": "integer", "description": "scale-deployment only"}
+            if "delete-pod" in kinds:
+                params["pod"] = {"type": "string", "description": "delete-pod only: pod name"}
+            if "set-resources" in kinds:
+                params["container"] = {
+                    "type": "string",
+                    "description": "set-resources only: container name (optional)",
+                }
+                params["memory"] = {
+                    "type": "string",
+                    "description": "set-resources only: memory limit, e.g. 512Mi",
+                }
+                params["cpu"] = {
+                    "type": "string",
+                    "description": "set-resources only: CPU limit, e.g. 500m",
+                }
+            if "set-config" in kinds:
+                params["key"] = {"type": "string", "description": "set-config only: ConfigMap key"}
+                params["value"] = {"type": "string", "description": "set-config only: new value"}
+            if "hpa-bounds" in kinds:
+                params["min_replicas"] = {
+                    "type": "integer",
+                    "description": "hpa-bounds only: minimum replicas",
+                }
+                params["max_replicas"] = {
+                    "type": "integer",
+                    "description": "hpa-bounds only: maximum replicas",
+                }
+            if len(self.scope.all_namespaces) > 1:
+                params["namespace"] = {
+                    "type": "string",
+                    "enum": list(self.scope.all_namespaces),
+                    "description": "target namespace",
+                }
+            params["recommended_action"] = {
+                "type": "string",
+                "description": "escalate only: recommended human remediation step",
+            }
         return params
 
     def _submit(
@@ -272,11 +327,52 @@ class Investigator:
         reason: str,
         evidence_ids: list[str],
         replicas: int | None = None,
+        recommended_action: str | None = None,
+        pod: str | None = None,
+        container: str | None = None,
+        memory: str | None = None,
+        cpu: str | None = None,
+        key: str | None = None,
+        value: str | None = None,
+        min_replicas: int | None = None,
+        max_replicas: int | None = None,
+        to_revision: int | None = None,
+        namespace: str | None = None,
     ) -> str:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
             raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
-        params = {"replicas": replicas} if replicas is not None else {}
+        extra = {
+            "replicas": replicas,
+            "recommended_action": recommended_action,
+            "pod": pod,
+            "container": container,
+            "memory": memory,
+            "cpu": cpu,
+            "key": key,
+            "value": value,
+            "min_replicas": min_replicas,
+            "max_replicas": max_replicas,
+            "to_revision": to_revision,
+            "namespace": namespace,
+        }
+        params: dict[str, Any] = {k: val for k, val in extra.items() if val is not None}
+
+        def _resolve_live_labels() -> dict[str, str] | None:
+            if not (
+                self.scope.has_selectors and self.scope.target(target, namespace=namespace) is None
+            ):
+                return None
+            resolver = getattr(self.executor, "resolve_labels", None)
+            if not callable(resolver):
+                return None
+            found = resolver(target, namespace)
+            if found is None:
+                with contextlib.suppress(TypeError):
+                    found = resolver(target, namespace, kind="StatefulSet")
+            return found
+
+        live_labels = _resolve_live_labels()
         v = self.policy.decide(
             kind,
             target,
@@ -285,11 +381,74 @@ class Investigator:
             params=params,
             incident=self.incident_id,
             history=self.history,
+            namespace=namespace,
+            labels=live_labels,
+        )
+        resolved_t = self.scope.target(target, namespace=namespace, labels=live_labels)
+        eff_ns = (
+            namespace
+            or (resolved_t.namespace if resolved_t is not None and resolved_t.namespace else None)
+            or (self.scope.default_namespace if len(self.scope.all_namespaces) > 1 else "")
         )
         p = Proposal(kind, target, reason, tuple(evidence_ids), v.tier, v.decision, v.reason)
         p.params = params
         self.result.proposals.append(p)
         self.events.emit("action.proposed", action=kind, target=target, tier=v.tier, reason=reason)
+        if v.tier == 0 and v.decision == "allow":
+            p.escalated = True
+            self.events.emit(
+                "action.decided",
+                action=kind,
+                target=target,
+                decision=v.decision,
+                approved=True,
+                approved_by=None,
+            )
+            self.events.emit(
+                "action.escalated",
+                action=kind,
+                target=target,
+                reason=reason,
+                recommended_action=recommended_action,
+                evidence=list(evidence_ids),
+            )
+            step = recommended_action or reason
+            return f"escalated to a human for {target}: {step}"
+        if v.decision in ("allow", "needs-approval") and self.executor is not None:
+            cmd_fn = getattr(self.executor, "command", None)
+            if callable(cmd_fn):
+                try:
+                    p.command = str(cmd_fn(p))
+                except Exception:
+                    p.command = None
+            dry_fn = getattr(self.executor, "dry_run", None)
+            if self.scope.dry_run_first and callable(dry_fn):
+                try:
+                    with self.budget.paused():
+                        dry = dry_fn(p)
+                except Exception as e:
+                    p.error = f"dry-run failed: {type(e).__name__}: {e}"
+                    self.events.emit(
+                        "action.dry_run",
+                        action=kind,
+                        target=target,
+                        command=p.command,
+                        ok=False,
+                        error=p.error,
+                    )
+                    self.events.emit("action.failed", action=kind, target=target, error=p.error)
+                    return f"not executed: {p.error}"
+                p.command = dry.command
+                p.dry_run_diff = dry.diff
+                self.result.ledger.record("dry_run", dry.command, dry.diff or "(no diff)")
+                self.events.emit(
+                    "action.dry_run",
+                    action=kind,
+                    target=target,
+                    command=dry.command,
+                    ok=True,
+                    diff=dry.diff,
+                )
         approved = v.decision == "allow"
         if v.decision == "needs-approval" and self.approver is not None:
             with self.budget.paused():
@@ -299,6 +458,7 @@ class Investigator:
                 # minutes may have passed: another incident may have acted on the target, a
                 # cooldown or the per-incident cap may now apply. A yes approves this action
                 # under the rules as they stand now, not as they stood when it was asked.
+                live_labels = _resolve_live_labels()
                 again = self.policy.decide(
                     kind,
                     target,
@@ -307,6 +467,8 @@ class Investigator:
                     params=params,
                     incident=self.incident_id,
                     history=self.history,
+                    namespace=namespace,
+                    labels=live_labels,
                 )
                 if again.decision == "deny":
                     approved = False
@@ -315,7 +477,7 @@ class Investigator:
             "action.decided",
             action=kind,
             target=target,
-            decision=v.decision,
+            decision=p.decision,
             approved=approved,
             approved_by=p.approved_by,
         )
@@ -329,15 +491,34 @@ class Investigator:
             )
         if self.executor is None:
             return "not executed: no executor attached"
-        if not self.history.claim(target, self.incident_id):
+        if not self.history.claim(target, self.incident_id, namespace=eff_ns):
             p.policy_reason = f"{target} is being changed by another incident"
             self.events.emit("action.failed", action=kind, target=target, error=p.policy_reason)
             return f"not executed: {p.policy_reason}; one action at a time"
+        # Re-check policy after acquiring target claim to close TOCTOU cooldown/cap races.
+        post_claim = self.policy.decide(
+            kind,
+            target,
+            self.mode,
+            executable=self.executable,
+            params=params,
+            incident=self.incident_id,
+            history=self.history,
+            namespace=namespace,
+            labels=live_labels,
+        )
+        if post_claim.decision == "deny":
+            self.history.release(target, self.incident_id, namespace=eff_ns)
+            p.decision, p.policy_reason = "deny", post_claim.reason
+            self.events.emit("action.failed", action=kind, target=target, error=post_claim.reason)
+            return f"not executed: {post_claim.reason}"
         try:
             with self.budget.paused():
                 return self._execute(p)
         finally:
-            self.history.finish(self.incident_id, kind, target, executed=p.executed)
+            self.history.finish(
+                self.incident_id, kind, target, executed=p.executed, namespace=eff_ns
+            )
 
     def _execute(self, p: Proposal) -> str:
         kind, target = p.kind, p.target

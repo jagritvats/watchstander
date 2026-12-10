@@ -166,6 +166,9 @@ def serve(
     approval_token_env: str = typer.Option(
         "WATCHSTANDER_APPROVAL_TOKEN", help="env var holding the bearer token for approvals"
     ),
+    read_token_env: str = typer.Option(
+        "WATCHSTANDER_READ_TOKEN", help="optional env var holding a bearer token for read endpoints"
+    ),
     allow_anonymous_approvals: bool = typer.Option(
         False, help="let anyone who reaches the port approve (local experiments only)"
     ),
@@ -204,6 +207,7 @@ def serve(
         chat,
         scope=scope,
         approval_token=token or None,
+        read_token=os.environ.get(read_token_env) or None,
         alerts_token=os.environ.get(alerts_token_env) or None,
     )
     uvicorn.run(create_app(service), host=host, port=port)
@@ -231,8 +235,15 @@ def mcp(
 
 
 @config_app.command("check")
-def config_check(config: Path = CONFIG, as_json: bool = typer.Option(False, "--json")) -> None:
+def config_check(
+    config: Path = CONFIG,
+    as_json: bool = typer.Option(False, "--json"),
+    check_rbac_live: bool = typer.Option(
+        False, "--check-rbac", help="run kubectl auth can-i against the cluster for each target"
+    ),
+) -> None:
     """Validate the scope file and print what the agent may do under it."""
+    from .act import check_rbac
     from .rules import Policy
 
     scope = scope_from(config)
@@ -240,9 +251,14 @@ def config_check(config: Path = CONFIG, as_json: bool = typer.Option(False, "--j
         policy = Policy.from_scope(scope)
     except Exception as e:  # a plugin that does not import, or is not a rule
         raise typer.BadParameter(f"policy plugins: {e}", param_hint="--config") from None
+    gaps = check_rbac(scope) if check_rbac_live else []
     summary = describe(scope, policy.rule_names)
+    if check_rbac_live:
+        summary["rbac_gaps"] = [g.__dict__ for g in gaps]
     if as_json:
         console.print_json(json.dumps(summary))
+        if gaps:
+            raise typer.Exit(1)
         return
     console.print(f"[bold]scope[/bold] {config or '(default)'}: valid")
     console.print(f"namespace {scope.namespace}, mode {scope.mode}")
@@ -260,6 +276,11 @@ def config_check(config: Path = CONFIG, as_json: bool = typer.Option(False, "--j
         f"{'undo' if r.undo_on_timeout else 'escalate, leave in place'} on a timeout"
     )
     console.print(f"recovery signals: {', '.join(sorted(r.signals)) or '(none: alert state only)'}")
+    if gaps:
+        console.print("[bold red]RBAC mismatches:[/bold red]")
+        for g in gaps:
+            console.print(f"  {g.target}: cannot {g.verb} {g.resource} ({g.detail})")
+        raise typer.Exit(1)
 
 
 @config_app.command("explain")
@@ -294,10 +315,12 @@ def describe(scope: Scope, rule_names: tuple[str, ...] = ()) -> dict[str, Any]:
     proposable = scope.proposable(SUPPORTED)
     return {
         "namespace": scope.namespace,
+        "namespaces": list(scope.all_namespaces),
         "mode": scope.mode,
         "targets": [
             {
-                "name": t.name,
+                "name": t.label,
+                "namespace": t.namespace or scope.namespace,
                 "actions": [k for k in proposable if t.allows(k)],
                 "mode": narrower(scope.mode, t.mode),
                 "replicas": f"{t.replicas.min}..{t.replicas.max}",
@@ -324,30 +347,66 @@ def build_service(
     *,
     scope: Scope,
     approval_token: str | None,
+    read_token: str | None = None,
     signals=None,
     executor_factory=None,
     policy=None,
+    rbac_runner=None,
+    store=None,
+    notifier=None,
+    image_tags_fn=None,
     alerts_token: str | None = None,
     verify_alerts: bool = True,
 ):
     """The service `serve` runs. In an acting mode every investigation gets an executor, a
     recovery check on its own page, and (through the executor) a rollback. One action history
     is shared by all incidents, so cooldowns and the one-action-per-target lock see them all."""
-    from .act import KubeExecutor, firing_pages
+    from .act import KubeExecutor, RbacMismatchError, check_rbac, firing_pages
     from .api import Service, prometheus_verifier
+    from .notify import Notifier
     from .recovery import ProgressRecoveryChecker
     from .rules import ActionHistory, Policy
+    from .store import StateStore
     from .tools import Signals
+    from .writeup import workload_image_tags
+
+    rbac_gaps = []
+    if scope.mode != "read-only" and scope.rbac_check_on_startup:
+        kw = {"run": rbac_runner} if rbac_runner is not None else {}
+        rbac_gaps = check_rbac(scope, **kw)
+        if rbac_gaps:
+            if scope.on_rbac_mismatch == "refuse":
+                raise RbacMismatchError(rbac_gaps)
+            scope = scope.model_copy(update={"mode": "read-only"})
+            policy = None  # rebuild for the degraded scope
 
     signals = signals or Signals()
     policy = policy or Policy.from_scope(scope)
-    history = ActionHistory()
+    if store is None and scope.state_db:
+        store = StateStore(scope.state_db)
+    if notifier is None:
+        n = scope.notifications
+        notifier = Notifier.from_env(
+            webhook_url_env=n.webhook_url_env,
+            slack_webhook_env=n.slack_webhook_env,
+            public_url=n.public_url,
+        )
+    history = ActionHistory(store=store)
     acting = scope.mode != "read-only"
     make_executor = executor_factory or (
         lambda: KubeExecutor(namespace=scope.namespace, scope=scope)
     )
+    tags_fn = image_tags_fn or (
+        (lambda: workload_image_tags(scope.namespace)) if scope.draft_inbox_dir else None
+    )
 
     def factory(events, approver, incident):
+        if rbac_gaps:
+            events.emit(
+                "rbac.degraded",
+                reason="RBAC mismatch at startup; running read-only",
+                gaps=[g.__dict__ for g in rbac_gaps],
+            )
         return Investigator(
             chat,
             read_tools(signals=signals, scope=scope),
@@ -377,9 +436,21 @@ def build_service(
     return Service(
         factory,
         approval_token=approval_token,
+        read_token=read_token,
+        require_auth_for_reads=scope.require_auth_for_reads,
+        identity_header=scope.approvals_identity_header,
         approval_timeout_s=scope.approval_timeout_seconds,
         dedup_labels=scope.dedup_labels,
-        verify=prometheus_verifier(fetch_alerts, scope.dedup_labels) if verify_alerts else None,
+        store=store,
+        notifier=notifier,
+        draft_inbox_dir=scope.draft_inbox_dir,
+        image_tags_fn=tags_fn,
+        verify=prometheus_verifier(
+            fetch_alerts, scope.dedup_labels, allowed_namespaces=scope.all_namespaces
+        )
+        if verify_alerts
+        else None,
         alerts_token=alerts_token,
         max_open_incidents=scope.max_open_incidents,
+        max_retained_incidents=scope.max_retained_incidents,
     )

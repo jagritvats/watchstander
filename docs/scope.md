@@ -21,10 +21,11 @@ scope that tries to pass one fails to load, and the error names the setting:
 | ceiling (in code) | what a scope may do | refused |
 |---|---|---|
 | action kinds: `policy.CATALOG` | switch a kind off, allow it on some targets only | unknown kinds (`kubectl-exec`) |
-| tiers: 1 scoped and reversible, 2 wide, 3 irreversible | raise a tier (restart becomes tier 2 and needs approval) | lowering a tier; enabling or allowing any tier-3 kind (purge, delete) |
+| tiers: 0 escalate (no cluster write), 1 scoped and reversible, 2 wide, 3 irreversible | raise a tier (restart becomes tier 2 and needs approval) | lowering a tier; restricting tier-0 `escalate`; enabling or allowing any tier-3 kind (purge, delete) |
 | modes: `read-only` < `approve-all` < `auto-tier1` | a stricter mode for one target | a looser one (a target mode never loosens the global mode) |
 | readable kinds: `tools.kube.KINDS` | read fewer kinds | `secrets`, or any kind not in the list |
 | replicas: at most 50 | set per-target bounds | bounds above 50, or min above max |
+| resource limit ratio: at most 4.0x | set per-target `resources.max_ratio` | ratio above 4.0x or ≤ 1.0x |
 | policy rules | add restrictions | rules that allow: they cannot (see below) |
 
 Unknown keys are errors too, so a typo such as `mod: auto-tier1` cannot silently do nothing.
@@ -55,19 +56,36 @@ it), [`generic.yaml`](../examples/scope/generic.yaml) (a starting point for your
 
 ```yaml
 version: 1                       # required to be 1 when given
-namespace: shop                  # the namespace the agent reads and acts in
+namespace: shop                  # primary namespace
+namespaces: [shop, payments]     # optional: when set (>1), read tools gain a namespace arg
 mode: approve-all                # read-only | approve-all | auto-tier1
+dry_run_first: true              # run server-side dry-run and diff before acting
+gitops_safe_only: false          # deny spec-mutating actions that conflict with ArgoCD/Flux self-heal
+rbac_check_on_startup: true      # run `kubectl auth can-i` for every writable target at startup
+on_rbac_mismatch: refuse         # refuse | read-only
+require_auth_for_reads: false    # require WATCHSTANDER_READ_TOKEN on /, /incidents, /approvals/{id}
+approvals_identity_header: null  # e.g. X-Forwarded-Email; when set, overrides self-reported approver
+max_retained_incidents: 200      # cap in-memory terminal incidents and answered approvals
 
 kinds:                           # per action kind; only narrowing settings
   set-config: {enabled: false}   # off everywhere
   rollback-deployment: {tier: 2} # raise a tier: now it needs a human
 
-targets:                         # the Deployments the agent may change; nothing else
+targets:                         # Deployments or StatefulSets by name or label selector
   - name: ledger-service
     mode: read-only              # stricter than the global mode, for this target only
   - name: pricing-api
-    actions: [rollout-restart, rollback-deployment]   # default: every enabled kind
-    replicas: {min: 2, max: 8}   # bounds for scale-deployment (default 1..6, ceiling 50)
+    kind: Deployment             # Deployment (default) | StatefulSet
+    actions: [rollout-restart, rollback-deployment, delete-pod, set-resources, hpa-bounds]
+    replicas: {min: 2, max: 8}   # bounds for scale-deployment and hpa-bounds (ceiling 50)
+    resources: {min_ratio: 0.5, max_ratio: 2.0}  # bounds for set-resources (max ceiling 4.0)
+    hpa: pricing-api             # optional HPA name (defaults to target name)
+  - name: settlement-worker
+    configmap: {name: settlement-cfg, allowed_keys: [BATCH_SIZE]}   # never Secrets
+    dlq_job: {image: watchstander/dlq-replayer:v1}                  # tier-2 Job, no exec
+  - namespace: payments
+    selector: {matchLabels: {watchstander.io/actionable: "true"}}   # weaker RBAC lock (no resourceNames)
+    actions: [rollout-restart]
 
 policy:
   limits:
@@ -87,13 +105,15 @@ policy:
       min_tier: 1                # match only kinds at this tier or above
       then: needs-approval       # deny | needs-approval
       reason: a human's call
-  plugins:                       # Python rules, "module:attr"; they run inside the agent
+  plugins:                       # Python rules, "module:attr"; govern with WATCHSTANDER_ALLOWED_PLUGIN_PREFIXES
     - watchstander.contrib.rules:business_hours_only_for_wide_actions
+  load_entry_points: false       # opt-in discovery of `watchstander.rules` package entry points
 
 read:
   kinds: [pods, deployments, replicasets, services, endpoints, events, configmaps]
   kafka: false                   # Kafka admin tools (exec into the broker); default: the env var
   knowledge: [runbooks]          # runbook and past-incident directories
+  enforce_namespace_queries: false  # require every PromQL/LogQL selector to filter to scoped namespaces
 
 system:                          # what the model is told about the system it guards
   summary: a small payments system
@@ -102,6 +122,12 @@ system:                          # what the model is told about the system it gu
   components: [ledger-service, postgres, ...]   # what a diagnosis may name; "none" is added
 
 budget: {max_usd: "1.00", max_tool_calls: 60, max_wall_seconds: 900}
+state_db: /var/lib/watchstander/state.sqlite   # optional SQLite persistence across restarts
+draft_inbox_dir: /var/lib/watchstander/inbox   # optional post-incident draft write-ups
+notifications:
+  webhook_url_env: WATCHSTANDER_WEBHOOK_URL
+  slack_webhook_env: WATCHSTANDER_SLACK_WEBHOOK
+  public_url: https://watchstander.internal
 recovery_timeout_seconds: 120    # the floor: how long to wait when nothing shows progress
 recovery:                        # see "Verifying recovery" below
   max_seconds: 900               # wait up to this long while the signal improves
@@ -137,6 +163,7 @@ The built-in rules, configured by the scope's `policy:` block:
 | `cooldown` | denies an action on a target that was changed less than N seconds ago, by any incident |
 | `one-action-per-target` | denies while another incident is acting on the same target |
 | `replica-bounds` | denies a scale outside the target's `replicas` bounds, or a count that is not a whole number |
+| `gitops-safe-only` | when enabled, denies spec-mutating actions (`scale-deployment`, `rollback-deployment`, `set-resources`, `set-config`, `pause-traffic`, `hpa-bounds`) |
 | `freeze:<reason>` | denies (or asks a human) inside a freeze window |
 | declarative `policy.rules` | restricts when every given condition matches |
 
@@ -316,6 +343,12 @@ helm upgrade --install watchstander deploy/helm/watchstander -n watchstander -f 
 ```
 
 Inside the image the runbooks are at `/app/runbooks`, so use that in `read.knowledge`.
+
+Optional chart hardening values in `deploy/helm/watchstander/values.yaml`:
+
+- `readAuth.tokenSecret`: mount `WATCHSTANDER_READ_TOKEN` for read endpoints (`/`, `/incidents`, `/approvals/{id}`).
+- `admissionPolicy.enabled: true`: render a Kubernetes `ValidatingAdmissionPolicy` + binding restricting the `watchstander` ServiceAccount from modifying container images, commands, args, env, `initContainers`, `volumes`, probes, or pod security fields on Deployments/StatefulSets.
+- `networkPolicy.enabled: true`: render a `NetworkPolicy` restricting ingress (deny-all by default when `allowedIngressNamespaces` is empty) and blocking egress to cloud IMDS (`169.254.169.254/32`).
 
 ## How this is tested
 

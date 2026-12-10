@@ -26,6 +26,7 @@ policy:
 read:
   knowledge: [runbooks]
 
+dry_run_first: true
 recovery_timeout_seconds: 120
 recovery:
   # The floor above is how long to wait when nothing shows progress. While an alert's signal
