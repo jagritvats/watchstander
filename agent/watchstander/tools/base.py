@@ -21,6 +21,21 @@ class ToolInputError(ValueError):
     pass
 
 
+class Observation(str):
+    """A tool result that carries a note for the ledger. It is a plain string to every caller.
+
+    unverified: the result is empty and the tool could not show that its source was collecting
+    (a scrape target gone, logs no longer arriving), so the empty answer proves nothing.
+    """
+
+    unverified: bool
+
+    def __new__(cls, text: str, *, unverified: bool = False) -> Observation:
+        obj = super().__new__(cls, text)
+        obj.unverified = unverified
+        return obj
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -96,9 +111,12 @@ class ToolBox:
         tool = self.tools.get(call.name)
         if tool is None:
             return Outcome(f"no tool named {call.name!r}", True, None)
+        unverified = False
         try:
             args = tool.validate(call.input)
-            result, failed = clip(tool.fn(**args)), False
+            raw = tool.fn(**args)
+            unverified = bool(getattr(raw, "unverified", False))
+            result, failed = clip(raw), False
         except ToolInputError as e:
             return Outcome(f"bad input: {e}", True, None)
         except Exception as e:  # a failed query is itself an observation
@@ -106,5 +124,5 @@ class ToolBox:
         if not tool.evidence:
             return Outcome(result, failed, None)
         query = ", ".join(f"{k}={v!r}" for k, v in sorted(args.items()))
-        entry = self.ledger.record(tool.name, query, result, error=failed)
+        entry = self.ledger.record(tool.name, query, result, error=failed, unverified=unverified)
         return Outcome(f"[{entry.id}] {result}", failed, entry.id)
