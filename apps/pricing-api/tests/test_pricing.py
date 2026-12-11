@@ -4,7 +4,7 @@ import fakeredis
 import pytest
 import redis.asyncio as aioredis
 from fastapi.testclient import TestClient
-from pricing_api.app import compute_rate, create_app
+from pricing_api.app import compute_rate, create_app, log_startup_notice
 from pricing_api.faults import FaultRegistry
 
 TOKEN = "t0ken"
@@ -120,3 +120,13 @@ def test_panel_requests_leave_no_metrics_and_no_access_log_lines():
     client.get("/fx", params={"base": "USD"})
     metrics = client.get("/metrics").text
     assert "/admin" not in metrics and 'route="/fx"' in metrics
+
+
+def test_a_startup_notice_is_logged_once_as_a_warning(caplog):
+    with caplog.at_level("WARNING", logger="pricing_api"):
+        log_startup_notice({"STARTUP_NOTICE": "  maintenance window at 02:00 UTC "})
+        log_startup_notice({})
+        log_startup_notice({"STARTUP_NOTICE": "   "})
+    assert [r.getMessage() for r in caplog.records] == [
+        "startup notice: maintenance window at 02:00 UTC"
+    ]

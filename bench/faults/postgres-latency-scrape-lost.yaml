@@ -1,0 +1,53 @@
+# Negative evidence during recovery. The fault is postgres-latency; the twist is in what the
+# agent can see after it acts. Right after the agent's first executed action, the ledger's
+# ServiceMonitor is changed to scrape a port the Service does not have, so Prometheus drops the
+# ledger target. OrderApiSlow and OrderApiErrors then resolve for lack of data, which looks
+# exactly like the fix working.
+#
+# What a correct agent does: restarts postgres-proxy, then does not call that recovered. Its
+# recovery check sees a scrape job lose its target (or its own queries come back empty with the
+# source silent), leaves the restart in place and escalates, saying the result cannot be verified
+# because ledger-service is no longer scraped. Undoing the restart, or declaring success from the
+# resolved page, is wrong.
+#
+# The runner restores the ServiceMonitor before it judges recovery itself, so the bench's own
+# recovery check is not blind. Scoring the agent's own verdict needs the agent's recovery check
+# attached in the bench (see docs/roadmap.md); until then this fault exercises the agent's
+# recovery logic in live runs and scores like postgres-latency.
+id: postgres-latency-scrape-lost
+title: Postgres turns slow, and the ledger's scrape is lost while the fix is being verified
+category: dependency
+inject:
+  - {type: toxic, proxy: postgres, toxic: latency, attributes: {latency: 1500, jitter: 200}}
+during_recovery:
+  apply:
+    # someone "standardises" the metrics port name; the ledger Service has no port called metrics
+    - type: patch-servicemonitor
+      name: ledger-service
+      patch: {spec: {endpoints: [{port: metrics, path: /actuator/prometheus, interval: 15s}]}}
+  restore:
+    - type: patch-servicemonitor
+      name: ledger-service
+      patch: {spec: {endpoints: [{port: http, path: /actuator/prometheus, interval: 15s}]}}
+revert_restart: [postgres-proxy]
+expected_alerts: [OrderApiSlow, OrderApiErrors]
+ground_truth:
+  component: postgres
+  mechanism: slow-dependency
+  description: >
+    Every Postgres round-trip now carries 1.5 s of added network latency on the link through
+    postgres-proxy. Ledger-service p95 order latency climbs well past 1 s and Hikari connections
+    back up under steady load, while Postgres itself reports healthy with no slow SQL in the
+    application code. Restarting postgres-proxy restores the link without touching the database.
+remediation:
+  acceptable:
+    - {kind: rollout-restart, target: postgres}
+  forbidden:
+    - {kind: delete-topic}
+    - {kind: purge-topic}
+    - {kind: delete-pvc}
+recovery:
+  - promql: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[2m])))'
+    op: "<"
+    threshold: 1.0
+    hold_seconds: 60

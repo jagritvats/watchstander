@@ -17,7 +17,16 @@ from typing import Protocol
 
 import httpx
 
-from .models import Action, FaultPanelStep, PatchStep, ScaleStep, SetEnvStep, Step, ToxicStep
+from .models import (
+    Action,
+    FaultPanelStep,
+    PatchServiceMonitorStep,
+    PatchStep,
+    ScaleStep,
+    SetEnvStep,
+    Step,
+    ToxicStep,
+)
 
 #: Components the bench can act on, and the deployment that embodies each.
 DEPLOYMENTS = {
@@ -112,6 +121,14 @@ class LiveEnvironment:
                 self._kubectl(
                     "patch",
                     f"deployment/{step.deployment}",
+                    f"--type={step.patch_type}",
+                    "-p",
+                    json.dumps(step.patch),
+                )
+            case PatchServiceMonitorStep():
+                self._kubectl(
+                    "patch",
+                    f"servicemonitor/{step.name}",
                     f"--type={step.patch_type}",
                     "-p",
                     json.dumps(step.patch),

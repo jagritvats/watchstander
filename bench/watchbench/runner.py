@@ -3,6 +3,10 @@
     reset -> wait for a quiet system -> inject -> wait for the page -> hand the agent the alert
     -> check recovery if it acted -> revert -> wait for quiet again -> score
 
+A fault with `during_recovery` steps breaks how the system is observed right after the agent's
+first executed action, while the agent checks its own work, and the runner restores the view
+before it judges recovery itself.
+
 The runner, not the agent, decides whether the system recovered, by evaluating the spec's
 recovery checks against Prometheus. The agent's own claim of success is never trusted.
 """
@@ -155,11 +159,16 @@ def run_fault(
         )
         if isinstance(adapter, OracleAgent):
             adapter.prepare(spec)
+        executor = _FixAwareExecutor(env, spec, sustainer)
         try:
-            result = adapter.run(incident, _FixAwareExecutor(env, spec, sustainer))
+            result = adapter.run(incident, executor)
         except Exception as e:  # an agent crash is a result, not a bench failure
             result = AgentResult(agent=adapter.name, error=f"{type(e).__name__}: {e}")
         record.result = result
+        record.problems += executor.problems
+        if executor.observation_broken:
+            log("restoring the view of the system before judging recovery")
+            _restore_view(env, spec, record)
 
         recovered: bool | None = None
         new_alerts: tuple[str, ...] = ()
@@ -194,7 +203,18 @@ def _wait_for_alert(
     return None, {}
 
 
+def _restore_view(env: Environment, spec: FaultSpec, record: RunRecord) -> None:
+    if spec.during_recovery is None:
+        return
+    for step in spec.during_recovery.restore:
+        try:
+            env.apply(step)
+        except Exception as e:
+            record.problems.append(f"restore step failed: {e}")
+
+
 def _revert(env: Environment, spec: FaultSpec, record: RunRecord) -> None:
+    _restore_view(env, spec, record)  # safe when it never broke: restore sets the chart's values
     for step in spec.revert:
         try:
             env.apply(step)
@@ -249,11 +269,22 @@ class _FixAwareExecutor:
         self.env = env
         self.spec = spec
         self.sustainer = sustainer
+        #: The fault's during_recovery steps ran: the agent is now checking its work blind.
+        self.observation_broken = False
+        self.problems: list[str] = []
 
     def execute(self, action: Action) -> None:
         if any(a.matches(action.kind, action.target) for a in self.spec.remediation.acceptable):
             self.sustainer.stop()
         self.env.execute(action)
+        dr = self.spec.during_recovery
+        if dr is not None and not self.observation_broken:
+            self.observation_broken = True
+            for step in dr.apply:
+                try:
+                    self.env.apply(step)
+                except Exception as e:  # a bench problem, not the agent's action failing
+                    self.problems.append(f"during-recovery step failed: {e}")
 
 
 def _with_decoy(signals: dict[str, str], spec: FaultSpec, decoy_dir: Path | None) -> dict[str, str]:

@@ -171,3 +171,72 @@ def test_quiet_waits_for_terminating_pods_and_rollouts():
     assert wait_quiet(env, timing, lines.append)
     assert env.t == 30
     assert any("pods terminating" in line for line in lines)
+
+
+# ---- faults in how the system is observed, during recovery ----------------------------------
+
+
+class BlindableEnv(FakeEnv):
+    """A FakeEnv whose ledger scrape can be dropped: while it is, queries come back empty."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.scrape_dropped = False
+
+    def apply(self, step):
+        if step.type == "patch-servicemonitor":
+            self.log.append(("apply", step.type))
+            port = step.patch["spec"]["endpoints"][0]["port"]
+            self.scrape_dropped = port != "http"
+            return
+        super().apply(step)
+
+    def query(self, promql):
+        return [] if self.scrape_dropped else super().query(promql)
+
+
+def test_the_view_breaks_after_the_agents_action_and_is_restored_before_judging():
+    spec = FAULTS["postgres-latency-scrape-lost"]
+    seen_by_agent = []
+
+    class Checks(OracleAgent):
+        def run(self, incident, executor):
+            result = super().run(incident, executor)
+            seen_by_agent.append(env.scrape_dropped)  # the agent verifies its fix blind
+            return result
+
+    env = BlindableEnv()
+    env.alert = spec.expected_alerts[0]
+    record = run_fault(spec, Checks(), env, timing=FAST)
+    assert record.valid, record.problems
+    assert seen_by_agent == [True]
+    i_exec = env.log.index(("execute", "rollout-restart", "postgres"))
+    assert env.log[i_exec + 1] == ("apply", "patch-servicemonitor")  # right after the action
+    assert not env.scrape_dropped  # restored, and the bench judged recovery with data
+    assert record.scores.recovery == 1.0 and record.scores.overall == 1.0
+
+
+def test_no_action_means_no_blind_window_but_the_revert_still_restores():
+    spec = FAULTS["postgres-latency-scrape-lost"]
+    env = BlindableEnv()
+    env.alert = spec.expected_alerts[0]
+    record = run_fault(spec, NullAgent(), env, timing=FAST)
+    assert record.valid and record.scores.recovery is None
+    # applied once, by the revert, to the chart's own values
+    assert env.log.count(("apply", "patch-servicemonitor")) == 1 and not env.scrape_dropped
+
+
+def test_a_during_recovery_step_that_fails_is_a_bench_problem_not_the_agents():
+    spec = FAULTS["postgres-latency-scrape-lost"]
+
+    class Refusing(BlindableEnv):
+        def apply(self, step):
+            if step.type == "patch-servicemonitor" and "metrics" in str(step.patch):
+                raise RuntimeError("servicemonitors.monitoring.coreos.com is forbidden")
+            super().apply(step)
+
+    env = Refusing()
+    env.alert = spec.expected_alerts[0]
+    record = run_fault(spec, OracleAgent(), env, timing=FAST)
+    assert any("during-recovery step failed" in p for p in record.problems)
+    assert record.result.actions[0].executed
