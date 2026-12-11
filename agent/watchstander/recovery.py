@@ -32,6 +32,20 @@ Signals are configured per alert in the scope:
 
 An alert without a signal is judged on its state alone (clear, and held), and since nothing then
 shows progress, it fails at the floor deadline, without undoing anything.
+
+A clear alert is only good news if the data behind it is still there. An alert whose scrape was
+dropped, or whose target went down, resolves for lack of data, which looks exactly like a
+recovery; and a sum() signal that lost one of its targets looks like progress. So "recovered"
+also needs **coverage**: no scrape job in the scope's namespaces has fewer targets up than just
+before the action, and the alert's own coverage query (when configured) returns data, all of it
+non-zero:
+
+    recovery:
+      coverage:
+        PodRestarting: 'count(kube_pod_info{namespace="shop"})'
+
+Missing coverage is treated like an unreadable Prometheus: no "recovered", no progress counted,
+no undo; at the deadline the action is left in place and a person is told the data is missing.
 """
 
 from __future__ import annotations
@@ -78,6 +92,10 @@ class ProgressRecoveryChecker:
     samples: list[tuple[float, float]] = field(default_factory=list, repr=False)
     #: The signal just before the action ran (set by before_action), the fairest baseline.
     pre_action_value: float | None = None
+    #: The scope's namespaces: whose scrape targets must not drop (empty: not checked).
+    namespaces: tuple[str, ...] = ()
+    #: Scrape targets up per job just before the action (set by before_action).
+    targets_before: dict[str, int] | None = None
 
     @property
     def spec(self) -> SignalSpec | None:
@@ -93,6 +111,7 @@ class ProgressRecoveryChecker:
         if alerts is not None:
             self.initial_firing = self.initial_firing | alerts[2]
         self.pre_action_value = self._signal(self.spec)
+        self.targets_before = self._targets_up()
 
     def __call__(self, p: Any = None) -> RecoveryResult:
         del p
@@ -113,6 +132,9 @@ class ProgressRecoveryChecker:
         clear_since: float | None = None
         value = baseline
         unreadable = 0
+        if self.targets_before is None:  # no snapshot before the action: the best we have
+            self.targets_before = self._targets_up()
+        missing: str | None = None
 
         def result(recovered: bool, harm: bool, reason: str) -> RecoveryResult:
             undo = harm or (not recovered and s.undo_on_timeout)
@@ -133,11 +155,14 @@ class ProgressRecoveryChecker:
                 return result(False, True, f"a new page fired after the action: {', '.join(new)}")
 
             value = self._signal(spec)
+            missing = self._missing_coverage()
+            # with part of the data gone, a falling sum is not progress
+            covered = missing is None
             if spec is not None and value is not None:
                 self.samples.append((round(now - start, 1), value))
                 if baseline is None:
                     baseline = best = value
-                if best is not None and spec.better(value, best, s.min_progress):
+                if covered and best is not None and spec.better(value, best, s.min_progress):
                     best, last_progress = value, now
                 settled = now - start >= s.settle_seconds  # a rollout's own churn is not harm
                 if settled:
@@ -145,7 +170,8 @@ class ProgressRecoveryChecker:
                         settled_best, settled_progress = value, now
                     elif spec.better(value, settled_best, s.min_progress):
                         settled_best, settled_progress = value, now
-                        last_progress = now  # recovering from the churn is progress too
+                        if covered:
+                            last_progress = now  # recovering from the churn is progress too
                 if (
                     settled
                     and baseline is not None
@@ -161,7 +187,7 @@ class ProgressRecoveryChecker:
 
             alert_clear = self.alert not in firing
             signal_ok = spec is None or (value is not None and spec.reached(value))
-            if alert_clear and signal_ok:
+            if alert_clear and signal_ok and covered:
                 clear_since = clear_since if clear_since is not None else now
                 if now - clear_since >= s.hold_seconds:
                     detail = f"; signal {_n(value)}" if spec is not None else ""
@@ -175,7 +201,8 @@ class ProgressRecoveryChecker:
             holding = clear_since is not None
             # the signal at target while the alert's own windows catch up counts as progress
             improving = spec is not None and (
-                now - last_progress < s.stall_seconds or (value is not None and spec.reached(value))
+                now - last_progress < s.stall_seconds
+                or (covered and value is not None and spec.reached(value))
             )
             if elapsed >= s.max_seconds:
                 eta = self._eta(spec, value)
@@ -184,11 +211,22 @@ class ProgressRecoveryChecker:
                     False,
                     f"still not recovered after {s.max_seconds:.0f}s (the cap)"
                     + (f"; signal {_n(baseline)} -> {_n(value)}" if spec is not None else "")
-                    + (f", about {eta:.0f}s more at the current rate" if eta else ""),
+                    + (f", about {eta:.0f}s more at the current rate" if eta else "")
+                    + (f"; the data behind it is missing: {missing}" if missing else ""),
                 )
             if elapsed >= self.floor_seconds and not holding and not improving:
+                if missing and alert_clear:
+                    return result(
+                        False,
+                        False,
+                        f"{self.alert} looks clear after {elapsed:.0f}s but cannot be verified: "
+                        f"the data behind it is missing ({missing}); an alert with no data "
+                        "resolves the same way a fixed one does",
+                    )
                 if unreadable and alerts is None:
                     why = f"Prometheus unreadable on {unreadable} polls"
+                elif missing:
+                    why = f"the data behind it is missing: {missing}"
                 elif spec is not None:
                     why = (
                         f"no progress for {s.stall_seconds:.0f}s; "
@@ -226,6 +264,63 @@ class ProgressRecoveryChecker:
                 name(a) for a in alerts if a.get("state") in ("firing", "pending") and page(a)
             ),
         )
+
+    def _values(self, promql: str) -> list[float] | None:
+        """An instant query's values (NaN dropped), or None if it cannot be read."""
+        try:
+            data = self.signals._get(f"{self.signals.prometheus}/api/v1/query", {"query": promql})[
+                "data"
+            ]
+        except Exception:
+            return None
+        if data["resultType"] == "scalar":
+            v = _float(data["result"][1])
+            return [] if v is None else [v]
+        return [v for v in (_float(r["value"][1]) for r in data["result"]) if v is not None]
+
+    def _targets_up(self) -> dict[str, int] | None:
+        """Scrape targets up per job in the scope's namespaces, or None (not checked/unreadable)."""
+        if not (self.settings.check_scrape_targets and self.namespaces):
+            return None
+        ns = "|".join(self.namespaces)
+        try:
+            data = self.signals._get(
+                f"{self.signals.prometheus}/api/v1/query",
+                {"query": f'count by (job) (up{{namespace=~"{ns}"}} == 1)'},
+            )["data"]
+        except Exception:
+            return None
+        out: dict[str, int] = {}
+        for r in data.get("result") or []:
+            v = _float(r["value"][1])
+            if v:
+                out[str(r.get("metric", {}).get("job", "?"))] = int(v)
+        return out
+
+    def _missing_coverage(self) -> str | None:
+        """None when the data behind the alert is there; otherwise what is missing."""
+        query = self.settings.coverage.get(self.alert)
+        if query:
+            vals = self._values(query)
+            if vals is None:
+                return f"coverage query unreadable ({query})"
+            if not vals:
+                return f"coverage query returned no data ({query})"
+            if any(v == 0 for v in vals):
+                return f"coverage query returned 0 ({query})"
+        before = self.targets_before
+        if before:  # None: not checked or unreadable then; {}: nothing was up to lose
+            now = self._targets_up()
+            if now is None:
+                return "scrape targets unreadable"
+            lost = [
+                f"{job} {n} -> {now.get(job, 0)}"
+                for job, n in sorted(before.items())
+                if now.get(job, 0) < n
+            ]
+            if lost:
+                return "fewer scrape targets up than before the action: " + ", ".join(lost)
+        return None
 
     def _signal(self, spec: SignalSpec | None) -> float | None:
         """The signal's value, or None if it cannot be read (no progress is then assumed)."""

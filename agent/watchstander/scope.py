@@ -23,7 +23,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import (
@@ -402,6 +402,14 @@ class RecoverySettings(_Strict):
     #: Undo an action whose recovery merely timed out (no harm seen). Off: a person decides.
     undo_on_timeout: bool = False
     signals: dict[str, SignalSpec] = {}
+    #: Per alert: PromQL that must return data, every value non-zero, before "recovered". It
+    #: shows the data behind the alert is still collected: an alert whose scrape was dropped
+    #: resolves for lack of data and would otherwise pass as recovered.
+    coverage: dict[str, Annotated[str, Field(min_length=1)]] = {}
+    #: Also require that no scrape job in the scope's namespaces has fewer targets up than just
+    #: before the action (`count by (job) (up{namespace=...} == 1)`). Catches a dropped scrape
+    #: for every alert, and partial scrape loss that makes a sum() signal look like progress.
+    check_scrape_targets: bool = True
 
     @model_validator(mode="after")
     def _ordered(self) -> RecoverySettings:
