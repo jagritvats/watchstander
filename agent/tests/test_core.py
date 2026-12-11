@@ -6,7 +6,7 @@ from watchstander.ledger import Ledger
 from watchstander.llm.base import ToolCall
 from watchstander.money import Price, fmt, usd
 from watchstander.policy import CATALOG, TARGETS, decide
-from watchstander.tools.base import Tool, ToolBox
+from watchstander.tools.base import Tool, ToolBox, fence
 
 
 def test_usd_parses_exactly_and_rejects_sub_micro_precision():
@@ -121,7 +121,8 @@ def _box():
 def test_tool_results_get_evidence_ids_and_failures_are_evidence_too():
     box = _box()
     a = box.call(ToolCall("1", "echo", {"text": "ab", "n": "2"}))
-    assert (a.content, a.evidence_id, a.is_error) == ("[E1] abab", "E1", False)
+    assert (a.content, a.evidence_id, a.is_error) == (fence("E1", "echo", "abab"), "E1", False)
+    assert box.ledger.entries["E1"].result == "abab"  # the ledger keeps the output unfenced
     b = box.call(ToolCall("2", "boom", {}))
     assert b.is_error and b.evidence_id == "E2" and "unreachable" in b.content
     assert box.ledger.entries["E2"].error
