@@ -66,10 +66,30 @@ class PatchStep(_Strict):
     patch_type: Literal["strategic", "merge", "json"] = "strategic"
 
 
+class PatchServiceMonitorStep(_Strict):
+    """Patch a ServiceMonitor: changes what Prometheus scrapes, not the service itself (a CRD, so
+    no strategic merge)."""
+
+    type: Literal["patch-servicemonitor"] = "patch-servicemonitor"
+    name: str
+    patch: dict[str, Any]
+    patch_type: Literal["merge", "json"] = "merge"
+
+
 Step = Annotated[
-    FaultPanelStep | ToxicStep | SetEnvStep | ScaleStep | PatchStep,
+    FaultPanelStep | ToxicStep | SetEnvStep | ScaleStep | PatchStep | PatchServiceMonitorStep,
     Field(discriminator="type"),
 ]
+
+
+class DuringRecovery(_Strict):
+    """Steps applied right after the agent's first executed action, while it checks whether that
+    action worked, and undone before the bench judges recovery itself. For faults in how the
+    system is observed rather than in the system: the fix is real, the view of it is not."""
+
+    apply: tuple[Step, ...] = Field(min_length=1)
+    #: Undo `apply`. Also run on every revert, so it must be safe when `apply` never ran.
+    restore: tuple[Step, ...] = Field(min_length=1)
 
 
 # ---- the fault spec ----------------------------------------------------------------------
@@ -188,6 +208,7 @@ class FaultSpec(_Strict):
     #: rollback that removes the "bad build").
     sustain_seconds: float | None = Field(default=None, gt=0)
     decoy: Decoy | None = None
+    during_recovery: DuringRecovery | None = None
 
 
 # ---- what an agent reports ---------------------------------------------------------------

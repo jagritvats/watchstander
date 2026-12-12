@@ -2,6 +2,13 @@
 
 Results are summarised before the model sees them (a range query becomes first/min/max/last per
 series), because raw dumps burn tokens without adding evidence.
+
+An empty result is only a finding if the source was collecting. "No errors in the last 15
+minutes" from a target that stopped being scraped, or from log streams that stopped arriving,
+looks exactly like a healthy system. So an empty PromQL or LogQL result is followed by a cheap
+probe of the same source, and the result says which it was: empty while the source is collecting
+(a finding), or empty with the source silent (UNVERIFIED: proves nothing, and marked so in the
+evidence ledger).
 """
 
 from __future__ import annotations
@@ -14,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from .base import Tool
+from .base import Observation, Tool
 
 NOISY_LABELS = {"endpoint", "instance", "prometheus", "job", "service", "container", "namespace"}
 
@@ -194,6 +201,100 @@ def check_query_namespaces(query: str, allowed: tuple[str, ...]) -> None:
         raise ValueError(f"unscoped metric/identifier {word!r} is missing a namespace selector")
 
 
+#: Labels that say where a series comes from (which target or workload). An empty-result probe
+#: keeps equality matchers on these, and namespace matchers, and drops the rest (status, uri,
+#: le, ...), which filter what the source reports rather than say whether it reports at all.
+SOURCE_LABELS = frozenset(
+    {
+        "namespace",
+        "job",
+        "service",
+        "instance",
+        "pod",
+        "container",
+        "endpoint",
+        "application",
+        "app",
+        "service_name",
+        "deployment",
+        "statefulset",
+        "consumergroup",
+        "topic",
+    }
+)
+#: How far back an empty-result probe looks for a source that has gone quiet.
+PROBE_LOOKBACK_MINUTES = 60
+#: At most this many selectors of one query are probed (each costs one or two queries).
+MAX_PROBES = 3
+
+_NAMED_SELECTOR = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)?\s*\{([^{}]*)\}")
+_MATCHER = re.compile(
+    r"""([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`)"""
+)
+
+
+def _bare_names(cleaned: str) -> list[str]:
+    """Metric names used without a selector block, e.g. `up` in `sum(up)`."""
+    rest = _SELECTOR_BLOCK.sub("{}", cleaned)
+    rest = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`', '""', rest)
+    rest = re.sub(r"\[[^\]]*\]", "", rest)
+    rest = re.sub(r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", "", rest)
+    names = []
+    for tok in re.finditer(r"\b([a-zA-Z_:][a-zA-Z0-9_:]*)\b", rest):
+        word, after = tok.group(1), rest[tok.end() :].lstrip()
+        if after.startswith(("{", "(")) or word.lower() in _PROM_KEYWORDS:
+            continue
+        names.append(word)
+    return names
+
+
+def source_selectors(promql: str) -> list[str]:
+    """The series selectors behind a PromQL expression, cut down to the labels that name a
+    source: what to probe when the expression comes back empty."""
+    cleaned = _strip_comments(promql)
+    out: list[str] = []
+    for m in _NAMED_SELECTOR.finditer(cleaned):
+        name = m.group(1) if m.group(1) and m.group(1).lower() not in _PROM_KEYWORDS else ""
+        kept = [
+            f"{label}{op}{value}"
+            for label, op, value in _MATCHER.findall(m.group(2))
+            if label == "namespace"
+            or (op == "=" and (label in SOURCE_LABELS or label == "__name__"))
+        ]
+        if not name and not any(k.startswith("__name__=") for k in kept):
+            continue
+        sel = f"{name}{{{','.join(kept)}}}" if kept else name
+        if sel not in out:
+            out.append(sel)
+    for name in _bare_names(cleaned):
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def stream_selector(logql: str) -> str | None:
+    """The stream selector of a LogQL query: its first `{...}`, quotes respected."""
+    start = logql.find("{")
+    if start < 0:
+        return None
+    quote: str | None = None
+    i = start + 1
+    while i < len(logql):
+        ch = logql[i]
+        if quote is not None:
+            if ch == "\\" and quote != "`":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'", "`"):
+            quote = ch
+        elif ch == "}":
+            return logql[start : i + 1]
+        i += 1
+    return None
+
+
 @dataclass
 class Signals:
     """Defaults reach the local k3d cluster's NodePorts; in-cluster, set WATCHSTANDER_* env."""
@@ -224,7 +325,7 @@ class Signals:
             return f"scalar {data['result'][1]}"
         rows = data["result"]
         if not rows:
-            return "no series (empty result)"
+            return self._empty_prom(promql)
         rows.sort(key=lambda s: _num(s["value"][1]), reverse=True)
         lines = [f"{_labels(s['metric'])} {_fmt(s['value'][1])}" for s in rows[:40]]
         if len(rows) > 40:
@@ -241,7 +342,7 @@ class Signals:
         )["data"]
         rows = data["result"]
         if not rows:
-            return "no series (empty result)"
+            return self._empty_prom(promql, minutes)
         lines = [f"window {minutes}m step {step_seconds}s; per series: first min max last"]
         for s in rows[:30]:
             vals = [_num(v[1]) for v in s["values"]]
@@ -253,6 +354,107 @@ class Signals:
         if len(rows) > 30:
             lines.append(f"... {len(rows) - 30} more series")
         return "\n".join(lines)
+
+    def _empty_prom(self, promql: str, minutes: int = 0) -> Observation:
+        """An empty PromQL result, with whether its sources are being scraped right now."""
+        head = "no series (empty result)"
+        sels = source_selectors(promql)[:MAX_PROBES]
+        if not sels:
+            return Observation(
+                f"{head}\nUNVERIFIED: the query names no series to check collection against, so "
+                "this empty result proves nothing",
+                unverified=True,
+            )
+        lookback = max(minutes, PROBE_LOOKBACK_MINUTES)
+        live, silent = [], []
+        for sel in sels:
+            try:
+                now = self._prom_count(f"count({sel})")
+                if now:
+                    live.append(f"{sel}: {now} series now")
+                    continue
+                before = self._prom_count(f"count(last_over_time({sel}[{lookback}m]))")
+            except Exception as e:  # the probe failing is no evidence either way
+                silent.append(f"{sel}: could not check ({type(e).__name__}: {str(e)[:120]})")
+                continue
+            if before:
+                silent.append(
+                    f"{sel} has no series now but had {before} in the last {lookback}m: its "
+                    "target is down or no longer scraped"
+                )
+            else:
+                silent.append(
+                    f"{sel} has had no series in the last {lookback}m: it is not collected under "
+                    "this name and these labels (prom_metrics finds names)"
+                )
+        if silent:
+            return Observation(
+                f"{head}\nUNVERIFIED: " + "; ".join(silent) + ". An empty result from a source "
+                "that is not collecting looks like a healthy one, so this proves nothing.",
+                unverified=True,
+            )
+        return Observation(
+            f"{head}\ncoverage: the sources are being scraped ({'; '.join(live)}), so the empty "
+            "result is a finding."
+        )
+
+    def _prom_count(self, promql: str) -> int:
+        if self.allowed_namespaces is not None:
+            check_query_namespaces(promql, self.allowed_namespaces)
+        data = self._get(f"{self.prometheus}/api/v1/query", {"query": promql})["data"]
+        rows = data.get("result") or []
+        if data.get("resultType") == "scalar":
+            return _total([{"value": rows}]) if rows else 0
+        return _total(rows)
+
+    def _empty_logs(self, logql: str, minutes: int, end: float) -> Observation:
+        """No log lines matched: did the selected streams ingest anything at all?"""
+        head = "no log lines matched"
+        sel = stream_selector(logql)
+        if sel is None:
+            return Observation(
+                f"{head}\nUNVERIFIED: no stream selector to check ingestion against, so this "
+                "proves nothing",
+                unverified=True,
+            )
+        try:
+            n = self._loki_count(sel, minutes, end)
+            if n:
+                return Observation(
+                    f"{head}\ncoverage: the streams {sel} ingested {n} lines in the last "
+                    f"{minutes}m and none matched, so the empty result is a finding."
+                )
+            lookback = max(minutes, PROBE_LOOKBACK_MINUTES)
+            earlier = self._loki_count(sel, lookback, end) if lookback > minutes else 0
+        except Exception as e:
+            return Observation(
+                f"{head}\nUNVERIFIED: could not check whether {sel} is ingesting "
+                f"({type(e).__name__}: {str(e)[:120]}), so this proves nothing",
+                unverified=True,
+            )
+        if earlier:
+            why = (
+                f"the streams {sel} ingested no lines in the last {minutes}m but {earlier} in the "
+                f"last {lookback}m: their logs have stopped arriving, or the service went quiet"
+            )
+        else:
+            why = (
+                f"the streams {sel} ingested no lines in the last {lookback}m: nothing matches "
+                "that selector, or nothing is shipping its logs (log_labels lists the streams)"
+            )
+        return Observation(
+            f"{head}\nUNVERIFIED: {why}. A quiet source and a broken pipeline look the same, so "
+            "this proves nothing.",
+            unverified=True,
+        )
+
+    def _loki_count(self, selector: str, minutes: int, end: float) -> int:
+        query = f"sum(count_over_time({selector}[{minutes}m]))"
+        if self.allowed_namespaces is not None:
+            check_query_namespaces(query, self.allowed_namespaces)
+        data = self._get(f"{self.loki}/loki/api/v1/query", {"query": query, "time": int(end * 1e9)})
+        rows = (data.get("data") or {}).get("result") or []
+        return _total(rows)
 
     def prom_metrics(self, contains: str) -> str:
         names = self._get(f"{self.prometheus}/api/v1/label/__name__/values", {})["data"]
@@ -300,7 +502,7 @@ class Signals:
                 hms = time.strftime("%H:%M:%S", time.gmtime(int(ts) / 1e9))
                 lines.append((int(ts), f"{hms} {who} {line[:400]}"))
         if not lines:
-            return "no log lines matched"
+            return self._empty_logs(logql, minutes, end)
         lines.sort(reverse=True)
         return "\n".join(text for _, text in lines[:limit])
 
@@ -438,6 +640,12 @@ class Signals:
                 self.trace,
             ),
         ]
+
+
+def _total(rows: list[dict[str, Any]]) -> int:
+    """The sum of an instant vector's values, NaN ignored (a count probe's answer)."""
+    vals = [_num(r["value"][1]) for r in rows]
+    return int(sum(v for v in vals if v == v))
 
 
 def _num(v: str) -> float:

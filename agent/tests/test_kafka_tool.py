@@ -211,7 +211,8 @@ async def test_kafka_tools_over_mcp_are_read_only_and_record_evidence():
     if hasattr(content, "content"):
         content = content.content
     text = "".join(getattr(c, "text", "") for c in content)
-    assert text.startswith("[E1] orders.placed-dlt:0 earliest=0 latest=4 messages=4")
+    assert text.startswith("[E1] <observation")
+    assert "\norders.placed-dlt:0 earliest=0 latest=4 messages=4" in text
     assert ledger.entries["E1"].tool == "kafka_topic_offsets"
 
 

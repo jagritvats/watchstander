@@ -134,6 +134,8 @@ recovery:                        # see "Verifying recovery" below
   hold_seconds: 60               # the page must stay clear this long (a flap restarts it)
   signals:
     SettlementLagGrowing: {promql: 'sum(kafka_consumergroup_lag{topic="orders.placed"})', direction: down, target: 200}
+  coverage:                      # data that must still be there before "recovered"
+    PodRestarting: 'count(kube_pod_info{namespace="shop"})'
 approval_timeout_seconds: 600    # an unanswered approval counts as declined
 dedup_labels: [service, namespace]   # one incident per alertname + these labels
 ```
@@ -183,9 +185,9 @@ recovery. So the check has three outcomes, and only evidence of harm undoes anyt
 
 | Outcome | When | What happens |
 |---|---|---|
-| **recovered** | the page is clear, its signal (if any) is at target, and both stay so for `hold_seconds` | done |
+| **recovered** | the page is clear, its signal (if any) is at target, the data behind it is still there (coverage, below), and all three stay so for `hold_seconds` | done |
 | **harm** | a page fires that was not firing or pending just before the action; or the signal is clearly worse than just before the action (`worsen_margin`) and has stopped recovering, after `settle_seconds` | undo: exact-revision rollback, previous replica count; a restart is escalated |
-| **not recovered, no harm** | past the floor (`recovery_timeout_seconds`) with no progress for `stall_seconds`; or still improving at `max_seconds` | left in place; the agent escalates with the signal's start and end values and, if improving, an estimate of the time left. `undo_on_timeout: true` restores the old undo-on-timeout behaviour |
+| **not recovered, no harm** | past the floor (`recovery_timeout_seconds`) with no progress for `stall_seconds`; or still improving at `max_seconds`; or the page looks clear but its data is missing | left in place; the agent escalates with the signal's start and end values and, if improving, an estimate of the time left, or with what data is missing. `undo_on_timeout: true` restores the old undo-on-timeout behaviour |
 
 A **signal** is one PromQL value per alert and the side that is better:
 
@@ -218,7 +220,35 @@ Notes:
   progress, so it fails at the floor, and since that is no evidence of harm it is left in place.
 - Prometheus unreachable, or a check that crashes, is no verdict: left in place, escalated.
 
-`watchstander config check` prints the window and which alerts have signals. The shop example
+**Coverage.** A clear page is only good news if the data behind it is still there. An alert whose
+scrape was dropped, or whose target went down, resolves for lack of data, which looks exactly
+like a recovery; and a `sum(...)` signal that lost one of its targets looks like progress. So
+"recovered" also needs:
+
+```yaml
+recovery:
+  check_scrape_targets: true   # the default
+  coverage:
+    PodRestarting: 'count(kube_pod_info{namespace="shop"})'
+    DeploymentUnavailable: 'count(kube_deployment_spec_replicas{namespace="shop"})'
+```
+
+- `check_scrape_targets`: just before the action the check counts the scrape targets up per job
+  in the scope's namespaces (`count by (job) (up{namespace=~"..."} == 1)`); "recovered" needs no
+  job below its count. A restart that takes its target down for a few seconds only restarts the
+  hold. A target already down before the action is not required back. More targets is fine.
+- `coverage`: per alert, a PromQL query that must return data, every value non-zero. Use it for
+  pages whose data comes from outside the scope's namespaces: kube-state-metrics runs in the
+  monitoring namespace, so `up` in `shop` does not see its scrape go.
+- Missing coverage is treated like an unreadable Prometheus: no "recovered", and the signal
+  moving does not count as progress; nothing is undone; at the floor the action is left in place
+  and the reason names what is missing.
+- The check cannot tell a deliberate scale-down of a scraped workload from lost scrapes: after
+  one it gives no "recovered", the action stays in place and a person confirms. If that is common
+  in your scope, set `check_scrape_targets: false` and rely on `coverage` queries.
+
+`watchstander config check` prints the window, which alerts have signals and which have
+coverage queries. The shop example
 (`examples/scope/shop.yaml`) and the Helm chart configure signals for every settlement and order
 page.
 

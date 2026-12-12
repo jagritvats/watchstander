@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .base import Tool
+from .base import Observation, Tool
 
 KINDS = (
     "pods",
@@ -132,8 +132,17 @@ class Kube:
         out = self._kubectl(*args, namespace=namespace)
         if grep:
             needle = grep.lower()
-            kept = [line for line in out.splitlines() if needle in line.lower()]
-            return "\n".join(kept) if kept else f"no lines containing {grep!r} in the last {tail}"
+            lines = [] if out == "(no output)" else out.splitlines()
+            kept = [line for line in lines if needle in line.lower()]
+            if kept:
+                return "\n".join(kept)
+            if not lines:
+                return Observation(
+                    f"no lines containing {grep!r}: UNVERIFIED, the pod returned no log lines at "
+                    "all, so this proves nothing",
+                    unverified=True,
+                )
+            return f"no lines containing {grep!r} in the last {len(lines)} lines read"
         return out
 
     def deploy_history(self, deployment: str, namespace: str | None = None) -> str:

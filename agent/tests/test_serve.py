@@ -64,6 +64,8 @@ def test_serve_verifies_recovery_on_the_page_and_can_roll_back():
     assert check.floor_seconds == 42
     # pages already firing when the incident opened are not "new" pages caused by the action
     assert check.initial_firing == {"OrderApiErrors", "SettlementLagGrowing"}
+    # a dropped scrape in the scope's namespaces blocks "recovered"
+    assert check.namespaces == ("payments",) and check.settings.check_scrape_targets
     assert inv.executor is ex and inv.rollback == ex.rollback
     assert svc.approval_token == "t"
 

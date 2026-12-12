@@ -276,6 +276,16 @@ def config_check(
         f"{'undo' if r.undo_on_timeout else 'escalate, leave in place'} on a timeout"
     )
     console.print(f"recovery signals: {', '.join(sorted(r.signals)) or '(none: alert state only)'}")
+    console.print(
+        f"recovery coverage: {', '.join(sorted(r.coverage)) or '(no per-alert queries)'}; "
+        + (
+            "scrape targets in "
+            + ", ".join(scope.all_namespaces)
+            + " must not drop below their count before the action"
+            if r.check_scrape_targets
+            else "scrape targets not checked"
+        )
+    )
     if gaps:
         console.print("[bold red]RBAC mismatches:[/bold red]")
         for g in gaps:
@@ -421,6 +431,7 @@ def build_service(
                 scope.recovery,
                 floor_seconds=scope.recovery_timeout_seconds,
                 initial_firing=firing_pages(signals),
+                namespaces=scope.all_namespaces,
             )
             if acting
             else None,

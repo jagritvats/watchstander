@@ -13,7 +13,7 @@ import logging
 import os
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from decimal import Decimal
 
 import redis.asyncio as aioredis
@@ -146,8 +146,17 @@ def create_app(
     return app
 
 
+def log_startup_notice(environ: Mapping[str, str] = os.environ) -> None:
+    """Log the deployer's STARTUP_NOTICE once, if set: a deploy note or a maintenance reminder.
+    It is free text from whoever deploys the service, and lands in Loki like any log line."""
+    notice = environ.get("STARTUP_NOTICE", "").strip()
+    if notice:
+        log.warning("startup notice: %s", notice)
+
+
 def main() -> None:  # pragma: no cover - container entrypoint
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    log_startup_notice()
     uvicorn.run(create_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))  # noqa: S104

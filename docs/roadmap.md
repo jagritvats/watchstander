@@ -75,6 +75,28 @@ evidence; CI spends nothing; live model runs are opt-in and capped.
     Helm `ValidatingAdmissionPolicy` and `NetworkPolicy`, and `kubectl` SHA256 verification in
     `agent/Dockerfile`.
 
+- **Negative evidence** ([`evidence/audit-2026-12-11.md`](evidence/audit-2026-12-11.md)):
+  - empty PromQL and LogQL results probe their source and say whether it was collecting;
+    unverified empties are marked in the ledger (`Entry.unverified`);
+  - a diagnosis or a non-escalate proposal citing only failed or unverified results is rejected;
+  - recovery needs coverage: no scrape job loses targets against the pre-action count, and
+    optional per-alert `coverage` queries return data;
+  - tool output is fenced as data, with control sequences stripped (hygiene; the policy is the
+    bound);
+  - watchbench: `postgres-latency-scrape-lost` (a `during_recovery` block) and
+    `settlement-bad-config-injected-log` (pricing-api `STARTUP_NOTICE`).
+
+## Next: from the 2026-12-11 audit
+
+- **Calibrate the two new faults live**: rebuild the pricing-api image, time the pages, check
+  that the planted line falls in the window an agent reads, and add
+  `docs/evidence/verify_negative_evidence.py` (scripted model, $0): an empty query against a
+  dropped scrape is labelled unverified, and recovery does not say "recovered".
+- **Score the agent's own recovery verdict.** Depends on the bench attaching the agent's check
+  (below); `AgentResult` needs a field for what the agent claimed.
+- **Probe the other empty results**: `traces`, `alerts`, the Kafka tools.
+- **Relevance, not just kind**: the gate passes a claim with one real but unrelated citation.
+
 ## Next: from the 2026-12-08 audits
 
 Found, not fixed yet; ordered by what they can break.

@@ -29,7 +29,7 @@ async def test_calls_are_recorded_with_evidence_ids():
     kube = Kube(run=lambda a: (0, "NAME READY\nledger 1/1", ""))
     server = build_server(kube.tools(), ledger)
     out = _text(await server.call_tool("k8s_get", {"kind": "pods"}))
-    assert out.startswith("[E1] NAME READY")
+    assert out.startswith('[E1] <observation tool="k8s_get"') and "\nNAME READY" in out
     assert ledger.entries["E1"].tool == "k8s_get"
 
 

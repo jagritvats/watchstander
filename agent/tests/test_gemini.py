@@ -9,7 +9,7 @@ from watchstander.llm.gemini_model import GeminiModel, to_contents
 from watchstander.llm.replay import ReplayModel
 from watchstander.loop import Investigator
 from watchstander.money import PRICES, Price
-from watchstander.tools.base import Tool
+from watchstander.tools.base import Tool, fence
 
 
 def _mock_client(handler):
@@ -372,7 +372,10 @@ def test_gemini_integrates_with_investigator_and_budget():
             {
                 "functionResponse": {
                     "name": "prom_query",
-                    "response": {"content": "[E1] lag 900", "is_error": False},
+                    "response": {
+                        "content": fence("E1", "prom_query", "lag 900"),
+                        "is_error": False,
+                    },
                 }
             }
         ],

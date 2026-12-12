@@ -2,6 +2,14 @@
 
 Screenshots and records from real runs, not mock-ups. Each one says where it came from.
 
+## 2026-12-11: negative evidence (no live run)
+
+An empty query result now says whether its source was collecting, and the ledger marks the
+unverified kind; claims resting only on failed or unverified results are rejected; recovery
+needs the data behind the page to still be there; tool output reaches the model fenced as data;
+and two adversarial watchbench faults. The k3d cluster was down, so this one has unit tests and
+no live run: [`audit-2026-12-11.md`](audit-2026-12-11.md).
+
 ## 2026-12-08: progress-aware recovery, and an audit
 
 After the right fix, the dead-letter page kept firing for 285.8 s and the postgres-latency page

@@ -3,7 +3,8 @@
 Deliberately simple (arXiv 2610.35767: simple harnesses beat hand-built RCA workflows). What the
 harness adds is structure the model cannot skip:
 
-- every observation gets an evidence id, and a diagnosis citing unknown ids is rejected;
+- every observation gets an evidence id, and a diagnosis citing unknown ids is rejected, as is
+  one (or a proposed action) citing only failed queries and unverified empty results;
 - the diagnosis is a draft from early on and is updated, so running out of budget still leaves
   an answer (25% of PLE's zero scores were runs that never wrote one);
 - actions are proposals; `policy.decide` says whether anything happens;
@@ -293,6 +294,18 @@ class Investigator:
             }
         return params
 
+    def _reject_weak(self, evidence_ids: list[str]) -> None:
+        """A claim resting only on failed queries and unverified empty results rests on nothing:
+        an empty answer from a source that stopped collecting looks like a healthy system."""
+        weak = self.result.ledger.only_weak(evidence_ids)
+        if weak:
+            raise ValueError(
+                f"every cited evidence id ({', '.join(e.id for e in weak)}) is a failed query or "
+                "an empty result whose source was not shown to be collecting, so it proves "
+                "nothing. Cite an observation that shows something, or first check that the "
+                "source is up."
+            )
+
     def _submit(
         self,
         component: str,
@@ -306,6 +319,7 @@ class Investigator:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown:
             raise ValueError(f"unknown evidence ids {unknown}; cite ids from tool results")
+        self._reject_weak(evidence_ids)
         d = Diagnosis(
             component, mechanism.strip(), summary.strip(), tuple(evidence_ids), confidence
         )
@@ -342,6 +356,8 @@ class Investigator:
         unknown = self.result.ledger.unknown(evidence_ids)
         if unknown or not evidence_ids:
             raise ValueError(f"cite evidence for the action (unknown or missing ids: {unknown})")
+        if kind != "escalate":  # handing over to a person because nothing can be seen is fine
+            self._reject_weak(evidence_ids)
         extra = {
             "replicas": replicas,
             "recommended_action": recommended_action,

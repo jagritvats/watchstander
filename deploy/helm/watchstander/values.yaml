@@ -93,6 +93,14 @@ scope:
         promql: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application="ledger-service",uri="/orders"}[1m])))'
         direction: down
         target: 1
+    # "Recovered" also needs the data behind the page. By default no scrape job in the namespace
+    # may have fewer targets up than just before the action (a dropped scrape resolves an alert
+    # for lack of data). These pages are built on kube-state-metrics, scraped from another
+    # namespace, so each gets a query that must return data, all non-zero.
+    check_scrape_targets: true
+    coverage:
+      PodRestarting: 'count(kube_pod_info{namespace="shop"})'
+      DeploymentUnavailable: 'count(kube_deployment_spec_replicas{namespace="shop"})'
   approval_timeout_seconds: 600
 
 resources:
